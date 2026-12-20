@@ -4,6 +4,26 @@ import XCTest
 
 @MainActor
 final class RealtimeCombatSessionTests: XCTestCase {
+  func testSightingRoundCanStartOnAStableSixtyMillisecondConnection() async throws {
+    let socket = ScriptedCombatSocket()
+    let time = ControlledCombatTime()
+    socket.initialSnapshot.rules.geometry = "sighting"
+    socket.initialSnapshot.phase = .calibrating
+    socket.onPing = { sent in
+      time.advance(by: 60)
+      return sent - 1000 + 30
+    }
+    let game = RealtimeCombatSession(gameClient: TicketOnlyClient(), makeTransport: {socket}, localNow: {time.read()})
+    defer {game.stop()}
+    game.start(session: Self.playerSession())
+    try await until {game.canSubmitSpatialInput}
+    XCTAssertGreaterThanOrEqual(socket.pingCount, 5)
+    XCTAssertEqual(game.clockUncertaintyMs, 30)
+    XCTAssertNotNil(game.submit(.start))
+    try await until {socket.commands.count == 1}
+    XCTAssertEqual(socket.connectCount, 1)
+  }
+
   func testClockHandshakeAndBoundedExactCommandWindow() async throws {
     let socket=ScriptedCombatSocket()
     let game=RealtimeCombatSession(gameClient:TicketOnlyClient(),makeTransport:{socket},localNow:{1000})
@@ -566,6 +586,7 @@ private final class ScriptedCombatSocket: CombatSocketConnecting {
   var initialSnapshot = RealtimeCombatTests.snapshot()
   var lastPing: (nonce: String, sent: Double)?
   var pingCount = 0
+  var onPing: ((Double) -> Double)?
   var automaticallyRepliesToPings = true
   var connectError: Error?
   func connect(ticket: CombatAccessTicket) throws -> AsyncThrowingStream<CombatWire.ServerMessage,Error> {
@@ -587,6 +608,7 @@ private final class ScriptedCombatSocket: CombatSocketConnecting {
     case .ping(let nonce,let sent):
       lastPing = (nonce, sent)
       pingCount += 1
+      if let onPing {serverTime = onPing(sent)}
       if automaticallyRepliesToPings {replyToLastPing()}
     default: break
     }

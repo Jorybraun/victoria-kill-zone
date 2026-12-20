@@ -29,9 +29,21 @@ struct CombatClock: Sendable {
     return true
   }
 
-  func isReady(at localMs: Double) -> Bool {
-    guard let lastSampleAtMs else {return false}
-    return samples.count >= 3 && uncertaintyMs <= 25 && localMs >= lastSampleAtMs && localMs - lastSampleAtMs <= 3000
+  func isReady(at localMs: Double, sighting: Bool = false) -> Bool {
+    guard let lastSampleAtMs, samples.count >= 3,
+      localMs >= lastSampleAtMs, localMs - lastSampleAtMs <= 3000 else {return false}
+    if uncertaintyMs <= 25 {return true}
+
+    // Quick Duel compares a local ray and body observation from one camera.
+    // A steady 55–80 ms round trip cannot satisfy the shared-frame limit
+    // even with no jitter. Allow it only after a full five-ping window.
+    // Keep reporting the measured uncertainty and retain all server checks.
+    guard sighting, uncertaintyMs <= 40, let offsetMs, samples.count >= 5 else {return false}
+    let window = samples.suffix(5)
+    guard let oldest = window.first, let newest = window.last,
+      localMs - oldest.localReceived <= 6000,
+      abs(newest.offset - offsetMs) <= 20 else {return false}
+    return window.filter { $0.uncertainty <= 45 && abs($0.offset - offsetMs) <= 12 }.count >= 3
   }
 
   func matchTime(at localMs: Double) -> Double? {

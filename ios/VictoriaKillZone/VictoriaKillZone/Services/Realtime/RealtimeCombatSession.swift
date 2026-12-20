@@ -70,8 +70,11 @@ final class RealtimeCombatSession: ObservableObject {
   var localPlayer: CombatWire.Player? {snapshot?.players.first(where:{$0.playerId == session?.playerId})}
   var hasCommandCapacity: Bool {pending.count < 32}
   var pendingCommandIDs: Set<String> {Set(pending.values.map(\.commandId))}
+  private func clockIsReady(at now: Double) -> Bool {
+    clock.isReady(at: now, sighting: snapshot?.rules.geometry == "sighting")
+  }
   var canSubmitSpatialInput: Bool {
-    state == .connected && clockReady && clock.isReady(at: localNow())
+    state == .connected && clockReady && clockIsReady(at: localNow())
       && receivedSnapshot && hasCommandCapacity && clockRecoveryDeadline == nil
   }
 
@@ -316,7 +319,7 @@ final class RealtimeCombatSession: ObservableObject {
       guard let localSent=pings.removeValue(forKey:nonce), localSent == sent else {return}
       let wasReady = clockReady
       _ = clock.observe(localSentMs:localSent,serverReceivedMs:received,serverSentMs:serverSent,localReceivedMs:localNow())
-      clockReady=clock.isReady(at:localNow()); clockUncertaintyMs=clock.uncertaintyMs
+      clockReady=clockIsReady(at:localNow()); clockUncertaintyMs=clock.uncertaintyMs
       if clockRecoveryDeadline != nil && clockReady {clockRecoveryDeadline=nil}
       // Armed players still close immediately to revoke authority readiness.
       if wasReady && !clockReady && !beginClockRecovery(at: localNow()) {
@@ -365,7 +368,7 @@ final class RealtimeCombatSession: ObservableObject {
         guard self.clockRecoveryIsValid(at: now) else {activeTransport.close(); return}
         self.pings=self.pings.filter {now - $0.value <= 5000}
         let wasReady = self.clockReady
-        self.clockReady=self.clock.isReady(at:now)
+        self.clockReady=self.clockIsReady(at:now)
         if wasReady && !self.clockReady && !self.beginClockRecovery(at: now) {activeTransport.close(); return}
         self.pings[nonce]=now
         do {
