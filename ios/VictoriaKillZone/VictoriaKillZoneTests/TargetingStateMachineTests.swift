@@ -77,6 +77,24 @@ final class TargetingStateMachineTests: XCTestCase {
     XCTAssertNil(machine.snapshot.skeleton)
   }
 
+  func testAmbiguityDropsFreshShotEvidenceAndIgnoresOlderVisionResults() {
+    var machine = readyMachine()
+    let skeleton = TargetingSkeleton(joints: [], bones: [], capturedAt: time(0.1))
+    machine.ingest(observation(at: 0.05, bodyConfidence: 0.9, torsoConfidence: 0.9), evaluatedAt: time(0.05))
+    machine.ingest(observation(at: 0.1, bodyConfidence: 0.9, torsoConfidence: 0.9, skeleton: skeleton),
+      evaluatedAt: time(0.1))
+    machine.noBodyObserved(capturedAt: time(0.09), evaluatedAt: time(0.11))
+    XCTAssertEqual(machine.snapshot.skeleton, skeleton)
+    XCTAssertEqual(machine.snapshot.hitZone, .torso)
+    machine.noBodyObserved(capturedAt: time(0.12), evaluatedAt: time(0.13))
+    XCTAssertNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.hitZone)
+    machine.ingest(observation(at: 0.11, bodyConfidence: 0.9, torsoConfidence: 0.9, skeleton: skeleton),
+      evaluatedAt: time(0.14))
+    XCTAssertNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.hitZone)
+  }
+
   func testValidShouldersAndLowerAnchorProduceTorsoLock() {
     var machine = readyMachine()
     machine.ingest(

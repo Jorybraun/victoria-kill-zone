@@ -3,6 +3,12 @@ import Foundation
 /// Player-facing descriptions derived from accepted state. These helpers never
 /// change authority eligibility, cooldowns, damage, or projectile timing.
 enum RealtimeArenaPresentation {
+  static func result(local: Int?, opponent: Int?) -> String {
+    guard let local, let opponent else {return "MATCH OVER"}
+    if local == opponent {return "DRAW"}
+    return local > opponent ? "VICTORY" : "DEFEAT"
+  }
+
   enum AbilityStatus: Equatable {
     case active(seconds: Int)
     case cooldown(seconds: Int)

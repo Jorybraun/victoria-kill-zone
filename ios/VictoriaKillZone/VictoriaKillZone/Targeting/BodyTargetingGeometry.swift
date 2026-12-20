@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 enum BodyTargetingGeometry {
   static func observation(
@@ -204,5 +205,93 @@ enum BodyTargetingGeometry {
       width: max(0, upperX - lowerX),
       height: max(0, upperY - lowerY)
     )
+  }
+}
+
+/// A Vision sighting has no metric depth. Place its rays on one plane, scaled
+/// to the observed shoulder span so the existing fixed-radius colliders keep
+/// their apparent proportions. Never use these coordinates as a range estimate.
+struct VisionSightingProjection: Sendable {
+  enum Orientation: Equatable, Sendable {
+    case portrait, upsideDown, landscapeLeft, landscapeRight
+
+    /// Invert Vision's oriented, lower-left image into the original rear-camera
+    /// sensor's top-left coordinates before applying the sensor intrinsics.
+    func sensorPoint(_ point: NormalizedTargetingPoint) -> SIMD2<Double> {
+      switch self {
+      case .landscapeRight: return SIMD2(point.x, 1 - point.y)
+      case .landscapeLeft: return SIMD2(1 - point.x, point.y)
+      case .portrait: return SIMD2(1 - point.y, 1 - point.x)
+      case .upsideDown: return SIMD2(point.y, point.x)
+      }
+    }
+  }
+
+  let orientation: Orientation
+  let resolution: CGSize
+  let intrinsics: simd_float3x3
+  let cameraToWorld: simd_float4x4
+
+  var imageAspect: Double {
+    guard resolution.width > 0, resolution.height > 0 else { return 1 }
+    let ratio = Double(resolution.width / resolution.height)
+    switch orientation {
+    case .portrait, .upsideDown: return 1 / ratio
+    case .landscapeLeft, .landscapeRight: return ratio
+    }
+  }
+
+  private func raySlope(for point: NormalizedTargetingPoint) -> SIMD2<Double>? {
+    guard (0.8...1).contains(point.confidence), (0...1).contains(point.x),
+      (0...1).contains(point.y), resolution.width > 0, resolution.height > 0
+    else { return nil }
+    let sensor = orientation.sensorPoint(point)
+    let fx = Double(intrinsics.columns.0.x), fy = Double(intrinsics.columns.1.y)
+    let cx = Double(intrinsics.columns.2.x), cy = Double(intrinsics.columns.2.y)
+    guard fx > 0, fy > 0, fx.isFinite, fy.isFinite,
+      (0...Double(resolution.width)).contains(cx), (0...Double(resolution.height)).contains(cy)
+    else { return nil }
+    return SIMD2((sensor.x * Double(resolution.width) - cx) / fx, (cy - sensor.y * Double(resolution.height)) / fy)
+  }
+
+  func skeleton(for pose: TargetingPose2D, confidence: Double, capturedAt: Date) -> TargetingSkeleton? {
+    guard (0.8...1).contains(confidence),
+      let left = pose.joints["leftShoulder"].flatMap(raySlope),
+      let right = pose.joints["rightShoulder"].flatMap(raySlope)
+    else { return nil }
+    let width = simd_distance(left, right)
+    guard width.isFinite, width > 0 else { return nil }
+    // Keep the existing torso radius inside the measured shoulder span.
+    let depth = 0.44 / width
+    guard (0.5...25).contains(depth) else { return nil }
+
+    // Only direct measurements. No implied hips, head or legs for a partial pose.
+    let names = [
+      "nose": "head", "neck": "neck_1_joint", "root": "root",
+      "leftShoulder": "left_arm_joint", "rightShoulder": "right_arm_joint",
+      "leftElbow": "left_forearm_joint", "rightElbow": "right_forearm_joint",
+      "leftWrist": "leftHand", "rightWrist": "rightHand",
+      "leftHip": "left_upLeg_joint", "rightHip": "right_upLeg_joint",
+      "leftKnee": "left_leg_joint", "rightKnee": "right_leg_joint",
+      "leftAnkle": "leftFoot", "rightAnkle": "rightFoot",
+    ]
+    var joints: [TargetingSkeletonJoint] = []
+    var measured: Set<String> = []
+    for (source, name) in names {
+      guard let slope = pose.joints[source].flatMap(raySlope) else { continue }
+      let point = cameraToWorld * SIMD4<Float>(
+        Float(slope.x * depth), Float(slope.y * depth), -Float(depth), 1)
+      guard point.x.isFinite, point.y.isFinite, point.z.isFinite, point.w == 1 else { return nil }
+      joints.append(.init(name: name,
+        position: .init(x: Double(point.x), y: Double(point.y), z: Double(point.z))))
+      measured.insert(source)
+    }
+    guard joints.count >= 3 else { return nil }
+    let bones = pose.bones.compactMap { bone -> TargetingSkeletonBone? in
+      guard measured.contains(bone.from), measured.contains(bone.to),
+        let from = names[bone.from], let to = names[bone.to] else { return nil }
+      return .init(from: from, to: to)
+    }
+    return TargetingSkeleton(joints: joints.sorted { $0.name < $1.name }, bones: bones, capturedAt: capturedAt)
   }
 }

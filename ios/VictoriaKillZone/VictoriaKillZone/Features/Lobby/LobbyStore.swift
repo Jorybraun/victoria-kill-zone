@@ -144,6 +144,18 @@ final class LobbyStore: ObservableObject {
     operation != nil
   }
 
+  // Once a seat is issued, a second join would consume another seat or
+  // return QUICK_DUEL_FULL. Keep the original capability for subscription retries.
+  var waitingForFirstSnapshot: Bool { session != nil && latestSnapshot == nil }
+
+  func retryLobbyConnection() {
+    guard waitingForFirstSnapshot, let session else { return }
+    snapshotTask?.cancel()
+    snapshotRetryTask?.cancel()
+    errorMessage = nil
+    startSnapshotSubscription(for: session)
+  }
+
   var isMatchInputLocked: Bool {
     guard isLiveNetworking, session != nil else { return false }
     return syncStatus == .connecting || syncStatus == .stale
@@ -378,6 +390,10 @@ final class LobbyStore: ObservableObject {
 
   func performJoinDuel() async {
     guard operation == nil else { return }
+    if waitingForFirstSnapshot {
+      retryLobbyConnection()
+      return
+    }
     let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !name.isEmpty else {
       errorMessage = "ENTER A CALLSIGN"
@@ -494,6 +510,8 @@ final class LobbyStore: ObservableObject {
           guard !Task.isCancelled else { return }
           self?.receive(snapshot, for: expectedSession)
         }
+        guard !Task.isCancelled, self?.latestSnapshot == nil else { return }
+        self?.subscriptionFailed(GameSessionClientError.invalidSnapshot, for: expectedSession)
       } catch {
         guard !Task.isCancelled else { return }
         self?.subscriptionFailed(error, for: expectedSession)
@@ -581,6 +599,9 @@ final class LobbyStore: ObservableObject {
     operation = nil
     if latestSnapshot == nil {
       present(error)
+      // An explicit retry reuses this seat. Do not repeat the same modal
+      // failure once per second while the lobby has yet to open.
+      return
     } else {
       syncStatus = .stale
     }

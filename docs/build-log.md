@@ -1,5 +1,18 @@
 # Build log
 
+## Quick Duel camera and sidearm — 2026-12-20
+
+Changed the native iPhone Quick Duel flow on top of `08c2729`. A player who already received a seat can resubscribe if the first snapshot fails. The preview and targeting now follow interface rotation. If ARKit lacks a tracked body, the Vision path uses the captured camera transform and requires a single observed pose, both shoulders and at least three confident landmarks. A missing lower body does not create a lower torso. The two-player limit, camera-only setup and server verdicts remain in place.
+
+An original SceneKit sidearm responds to trigger input. Server state controls the reload interval, damage and score. Reduced Motion suppresses recoil, muzzle flash and hand travel. There are no backend or release configuration changes.
+
+- Local `pnpm verify` passed. `pnpm verify:ios` passed with 74 simulation tests, 310 app tests, Debug builds of the app and test targets, and a Release app build for the arm64 iOS simulator.
+- The first-subscription failure test rejoined the lobby with one seat request. The tests also cover stale and ambiguous observations, sensor rotation, projected joints, partial cover, fire feedback and results.
+- Two Swift clients using the build 92 code on a Mac joined a fresh Quick Duel and reached the running state. Separately, a controlled socket check with synthetic data saw a missing sighting refused, one accepted torso shot change ammo from 8 to 7 and health from 100 to 66, then reload to 8. Neither check reproduces an unknown TestFlight build on a phone.
+- Release remains blocked. The live Worker accepted connections but did not supply the required release manifest in the admission snapshot. Worker verification and health evidence must match the release candidate. No deployment, signing or upload was performed.
+
+Physical trial pending on two iPhones. Record models and results for host and guest joining a fresh code, ready/start, camera permission and interruption, both landscape rotations, portrait, seated and standing opponents, cover, an empty frame, two people in view, held fire, reload, synchronized damage, respawn, results, audio, haptics and frame pacing. Vision projection uses an assumed shoulder width and cannot measure depth or distinguish a single bystander from the opponent. Trial in a private space with only the two players.
+
 ## Physical trial observation — Quick Play one-shot share, multi-room failure — 2026-09-17
 
 First physical-device datapoint for the ADR 0010 relocalized Quick Play design (TestFlight 0.1.1 (61) era code, prior to build 61's own trial). Host phone completed a successful area scan; a joiner phone physically located in a different room could not join the match. Diagnosis: expected ARKit physics — relocalization requires the joining camera to see features present in the shared map, and the host's one-shot map covered only the scanned room. The system behaved as designed; the design boundary is wrong for the intended free-roaming multi-room game. Owner direction recorded: free-roaming multi-room. Response: proposed ADR 0011 — continuous `ARSession.CollaborationData` exchange replaces the one-shot share for Quick Play. Device models on record with this Mac: iPhone 14 (host role unconfirmed), iPhone 16; iOS versions not recorded. No other physical evidence is claimed by this entry.

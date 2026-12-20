@@ -4,6 +4,26 @@ import XCTest
 
 @MainActor
 final class RealtimeLobbyIntegrationTests: XCTestCase {
+  func testFailedFirstSubscriptionRetriesTheExistingSeat() async throws {
+    let client = ArenaLobbyClient()
+    let store = makeStore(client)
+    store.displayName = "Guest"
+    store.joinCode = "ABC123"
+    await store.performJoinDuel()
+    XCTAssertTrue(store.waitingForFirstSnapshot)
+    client.endSubscription()
+    try await until {store.errorMessage != nil}
+    XCTAssertFalse(store.isBusy)
+    client.reopenSubscription()
+    await store.performJoinDuel()
+    XCTAssertEqual(client.joins, 1)
+    XCTAssertNil(store.errorMessage)
+    client.emit(Self.snapshot(count: 2, geometry: QuickDuel.geometry))
+    try await until {if case .waiting = store.route {true} else {false}}
+    XCTAssertFalse(store.waitingForFirstSnapshot)
+    store.leave()
+  }
+
   func testRealtimeCreateRequestsTwoSlotsWithoutChangingClassicRequest() async {
     let client = ArenaLobbyClient()
     let store = makeStore(client)
@@ -230,6 +250,10 @@ private final class ArenaLobbyClient: GameSessionClient, @unchecked Sendable {
   private let lock = NSLock()
   private var pair = AsyncThrowingStream<MatchSnapshot, Error>.makeStream()
   private var storedRequests: [CreateDuelRequest] = []
+  private var storedJoins = 0
+  var joins: Int {lock.withLock {storedJoins}}
+  func endSubscription() {lock.withLock {pair.continuation}.finish()}
+  func reopenSubscription() {lock.withLock {pair = AsyncThrowingStream<MatchSnapshot, Error>.makeStream()}}
   private var storedPrepares = 0
   private var storedLegacyStarts = 0
   var requests: [CreateDuelRequest] {lock.withLock {storedRequests}}
@@ -240,7 +264,7 @@ private final class ArenaLobbyClient: GameSessionClient, @unchecked Sendable {
     return .init(matchId: "match", code: "ABC123", playerId: "p0", sessionSecret: UUID().uuidString)
   }
   func joinDuel(_ request: JoinDuelRequest) async throws -> PlayerSession {
-    lock.withLock {pair = AsyncThrowingStream<MatchSnapshot, Error>.makeStream()}
+    lock.withLock {storedJoins += 1; pair = AsyncThrowingStream<MatchSnapshot, Error>.makeStream()}
     return .init(matchId: "match", code: "ABC123", playerId: "p0", sessionSecret: UUID().uuidString)
   }
   func setReady(session: PlayerSession, isReady: Bool) async throws {}

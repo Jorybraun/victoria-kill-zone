@@ -40,8 +40,12 @@ struct RealtimeCommandState {
   }
   mutating func resolve(id: String, accepted: Bool, reason: String?, at now: Date) {
     guard let command = pending.removeValue(forKey: id) else {return}
-    guard !accepted, command.order >= noticeOrder else {return}
+    guard command.order >= noticeOrder else {return}
     noticeOrder = command.order
+    if accepted {
+      notice = nil
+      return
+    }
     notice = Self.explanation(for: reason, action: command.action)
     noticeExpiresAt = now.addingTimeInterval(4)
   }
@@ -57,7 +61,7 @@ struct RealtimeCommandState {
     case "notReady" where action == .start:
       "Keep every player and their phone visible, then try Begin match again."
     case "notReady", "trackingLost", "poseStale", "poseMismatch":
-      "Tracking needs a fresh view of players and the arena reference."
+      "Keep your opponent in view while the camera catches up."
     case "notAlive": "You can act again after respawning."
     case "protected": "Wait for spawn protection to end."
     case "cooldown": "The weapon is recharging."

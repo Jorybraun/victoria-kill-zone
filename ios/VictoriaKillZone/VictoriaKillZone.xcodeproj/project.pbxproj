@@ -54,6 +54,7 @@
 		E9B93C0EF7644DA11810C646 /* SkeletonAnatomyModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75F5CA82F730B995EB944A1E /* SkeletonAnatomyModel.swift */; };
 		4DD1C577B38511C0F027B219 /* RealtimeArenaController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DB8AACEB1ED5F0006EAA860 /* RealtimeArenaController.swift */; };
 		810E61634284BC98C00CE3C1 /* RealtimeArenaPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28F2C6117B8ADD8A66DBF3A5 /* RealtimeArenaPolicy.swift */; };
+		8FA28E800662450783111DD6 /* DuelSidearm.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A8FB59CED14AA797A5760D /* DuelSidearm.swift */; };
 		D2D197558054D5270A7ED55D /* RealtimeArenaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9C7DEF4D5729F12A73E75A0 /* RealtimeArenaView.swift */; };
 		750F8F9F7CDFBC5A444C21CC /* RealtimeBodyAssociation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58CF9FCE4EDB0A5CBCD84D65 /* RealtimeBodyAssociation.swift */; };
 		5A1E2F3B4C5D6E7F809012A1 /* MatchReportClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E2F3B4C5D6E7F809012A2 /* MatchReportClient.swift */; };
@@ -159,6 +160,7 @@
 		75F5CA82F730B995EB944A1E /* SkeletonAnatomyModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Game/SkeletonAnatomyModel.swift"; sourceTree = SOURCE_ROOT; };
 		7DB8AACEB1ED5F0006EAA860 /* RealtimeArenaController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Realtime/RealtimeArenaController.swift"; sourceTree = SOURCE_ROOT; };
 		28F2C6117B8ADD8A66DBF3A5 /* RealtimeArenaPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Realtime/RealtimeArenaPolicy.swift"; sourceTree = SOURCE_ROOT; };
+		A1A8FB59CED14AA797A5760D /* DuelSidearm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Realtime/DuelSidearm.swift"; sourceTree = SOURCE_ROOT; };
 		C9C7DEF4D5729F12A73E75A0 /* RealtimeArenaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Realtime/RealtimeArenaView.swift"; sourceTree = SOURCE_ROOT; };
 		58CF9FCE4EDB0A5CBCD84D65 /* RealtimeBodyAssociation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Features/Realtime/RealtimeBodyAssociation.swift"; sourceTree = SOURCE_ROOT; };
 		5A1E2F3B4C5D6E7F809012A2 /* MatchReportClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VictoriaKillZone/Services/Realtime/MatchReportClient.swift"; sourceTree = SOURCE_ROOT; };
@@ -333,6 +335,7 @@
 				80C2DF972ADBF0FD92232E68 /* SkeletonMeshAsset.swift */,
 				AE118898F7AE97FE650FE79F /* GameCreditsView.swift */,
 				58CF9FCE4EDB0A5CBCD84D65 /* RealtimeBodyAssociation.swift */,
+				A1A8FB59CED14AA797A5760D /* DuelSidearm.swift */,
 				C9C7DEF4D5729F12A73E75A0 /* RealtimeArenaView.swift */,
 				5A1E2F3B4C5D6E7F809012B2 /* ReportProblemView.swift */,
 				28F2C6117B8ADD8A66DBF3A5 /* RealtimeArenaPolicy.swift */,
@@ -562,6 +565,7 @@
 				A11D0C2EF45A6B7C80112233 /* ReleaseManifest.swift in Sources */,
 				5A1E2F3B4C5D6E7F809012B1 /* ReportProblemView.swift in Sources */,
 				750F8F9F7CDFBC5A444C21CC /* RealtimeBodyAssociation.swift in Sources */,
+				8FA28E800662450783111DD6 /* DuelSidearm.swift in Sources */,
 				D2D197558054D5270A7ED55D /* RealtimeArenaView.swift in Sources */,
 				810E61634284BC98C00CE3C1 /* RealtimeArenaPolicy.swift in Sources */,
 				4DD1C577B38511C0F027B219 /* RealtimeArenaController.swift in Sources */,

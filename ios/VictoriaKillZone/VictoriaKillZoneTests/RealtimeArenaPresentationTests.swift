@@ -4,6 +4,35 @@ import XCTest
 @testable import VictoriaKillZone
 
 final class RealtimeArenaPresentationTests: XCTestCase {
+  func testSidearmReloadFollowsServerWindowEvenOnLateJoin() {
+    func pose(_ progress: Double?) -> DuelWeaponPose {
+      DuelWeaponPose(shotAge: 3, empty: true, reload: progress, reduceMotion: false)
+    }
+    XCTAssertEqual(pose(nil).slide, 1)
+    XCTAssertEqual(pose(0.45).magazine, 1)
+    XCTAssertEqual(pose(0.69).support, 1)
+    XCTAssertEqual(pose(0.69).magazine, 0)
+    XCTAssertEqual(pose(0.85).slide, 0)
+    XCTAssertEqual(pose(1), DuelWeaponPose(shotAge: 3, empty: false, reload: nil, reduceMotion: false))
+  }
+
+  func testMuzzleRecoilAndReducedMotion() {
+    let shot = DuelWeaponPose(shotAge: 0.025, empty: false, reload: nil, reduceMotion: false)
+    XCTAssertEqual(shot.kick, 1)
+    XCTAssertGreaterThan(shot.flash, 0)
+    let rest = DuelWeaponPose(shotAge: 0.2, empty: false, reload: nil, reduceMotion: false)
+    XCTAssertEqual(rest.kick, 0)
+    XCTAssertEqual(rest.flash, 0)
+    XCTAssertEqual(rest, DuelWeaponPose(shotAge: 0.025, empty: false, reload: 0.5, reduceMotion: true))
+  }
+
+  func testResultsUseLocalPerspectiveAndWaitForBothScores() {
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 1, opponent: 2), "DEFEAT")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: 1), "VICTORY")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: 2), "DRAW")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: nil), "MATCH OVER")
+  }
+
   func testOnlyCurrentLocalFieldOverridesCooldownAndExpiresAtBoundary() {
     let fields = [field(owner: "local", start: 1000, end: 3000), field(owner: "remote", start: 1000, end: 9000)]
     XCTAssertEqual(RealtimeArenaPresentation.slowFieldStatus(fields: fields, localPlayerID: "local", readyAt: 11000, now: 1000), .active(seconds: 2))

@@ -35,6 +35,15 @@ enum RealtimeAssociationPolicy {
     if let head = skeleton.position(of: "head"), valid(head) {
       result.append(.init(id: "head", kind: "sphere", zone: .head, center: values(head), a: nil, b: nil, radius: 0.12))
     }
+    // A seated opponent can expose both shoulders but no hips. Do not
+    // extend this short observed segment down behind the furniture.
+    if skeleton.position(of: "root") == nil,
+      let a = skeleton.position(of: "left_arm_joint"),
+      let b = skeleton.position(of: "right_arm_joint"),
+      valid(a), valid(b), (0.12...0.75).contains(distance(a, b)) {
+      result.append(.init(id: "torso", kind: "capsule", zone: .torso,
+        center: nil, a: values(a), b: values(b), radius: 0.075))
+    }
     let pairs: [(String, String, String, HitZone, Double)] = [
       ("torso", "root", "neck_1_joint", .torso, 0.18),
       ("left-upper-arm", "left_arm_joint", "left_forearm_joint", .limbs, 0.065),

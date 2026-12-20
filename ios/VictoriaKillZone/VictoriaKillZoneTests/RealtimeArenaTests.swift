@@ -172,6 +172,20 @@ final class RealtimeArenaTests: XCTestCase {
     let fulfilled = await condition(); XCTAssertTrue(fulfilled)
   }
 
+  func testSeatedOpponentHasOnlyAnObservedShoulderSegment() throws {
+    let left = TargetingSkeletonJoint(name: "left_arm_joint", position: .init(x: -0.18, y: 1, z: -2))
+    let right = TargetingSkeletonJoint(name: "right_arm_joint", position: .init(x: 0.18, y: 1, z: -2))
+    let body = TargetingSkeleton(joints: [left, right], bones: [], capturedAt: date)
+    let colliders = RealtimeAssociationPolicy.colliders(body)
+    XCTAssertEqual(colliders.count, 1)
+    let torso = try XCTUnwrap(colliders.first)
+    XCTAssertEqual(torso.a, [-0.18, 1, -2])
+    XCTAssertEqual(torso.b, [0.18, 1, -2])
+    XCTAssertEqual(torso.zone, .torso)
+    let partial = TargetingSkeleton(joints: [left], bones: [], capturedAt: date)
+    XCTAssertTrue(RealtimeAssociationPolicy.colliders(partial).isEmpty)
+  }
+
   func testCollidersUseOnlyObservedJointsWithStableIdentity() {
     let body = skeleton(includeHand: false)
     let colliders = RealtimeAssociationPolicy.colliders(body)

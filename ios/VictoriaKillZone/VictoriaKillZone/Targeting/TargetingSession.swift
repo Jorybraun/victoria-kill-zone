@@ -275,13 +275,11 @@ struct TargetingSkeleton: Equatable, Sendable {
   }
 }
 
-/// Screen-space pose used to draw the opponent skeleton when only 2D Vision
-/// joints are available. Coordinates are normalized to the portrait camera
-/// image with the origin at the bottom-left, matching Vision.
+/// Vision joints use the oriented camera image with a bottom-left origin.
 struct TargetingPose2D: Equatable, Sendable {
   let joints: [String: NormalizedTargetingPoint]
   let bones: [TargetingSkeletonBone]
-  /// Portrait image aspect ratio (width / height) used to map onto an
+  /// Oriented image aspect ratio (width / height) used to map onto an
   /// aspect-filled camera preview.
   let imageAspect: Double
 
@@ -589,9 +587,11 @@ struct TargetingStateMachine: Sendable {
   }
 
   mutating func noBodyObserved(capturedAt: Date, evaluatedAt date: Date) {
-    if lastProcessedObservationAt.map({ capturedAt > $0 }) ?? true {
-      lastProcessedObservationAt = capturedAt
-    }
+    guard lastProcessedObservationAt.map({ capturedAt >= $0 }) ?? true else { return }
+    lastProcessedObservationAt = capturedAt
+    // Hysteresis can keep the UI in body lock, but an empty or ambiguous
+    // observation must invalidate shot evidence immediately.
+    resetAimTracking()
     cameraBecameReady(at: date)
     tick(at: date)
   }
@@ -710,6 +710,7 @@ struct TargetingStateMachine: Sendable {
     let poseAge = observation.map { max(0, date.timeIntervalSince($0.capturedAt)) }
     let reportsFreshAim =
       reportsBody
+      && observation?.capturedAt == lastProcessedObservationAt
       && poseAge.map { $0 <= thresholds.poseStaleAfter } == true
 
     snapshot = TargetingSnapshot(
@@ -786,6 +787,26 @@ enum TargetingSessionFactory {
   import SwiftUI
   import Vision
 
+  private extension VisionSightingProjection.Orientation {
+    init(_ orientation: UIInterfaceOrientation) {
+      switch orientation {
+      case .landscapeRight: self = .landscapeRight
+      case .landscapeLeft: self = .landscapeLeft
+      case .portraitUpsideDown: self = .upsideDown
+      default: self = .portrait
+      }
+    }
+
+    var imageOrientation: CGImagePropertyOrientation {
+      switch self {
+      case .landscapeRight: return .up
+      case .landscapeLeft: return .down
+      case .portrait: return .right
+      case .upsideDown: return .left
+      }
+    }
+  }
+
   final class ARVisionTargetingSession: NSObject, ObservableObject, TargetingSession,
     @unchecked Sendable
   {
@@ -807,6 +828,8 @@ enum TargetingSessionFactory {
       qos: .userInitiated
     )
     private let poseRequest = VNDetectHumanBodyPoseRequest()
+    private var interfaceOrientation: UIInterfaceOrientation = .unknown
+    private var viewportSize: CGSize = .zero
     private var machine: TargetingStateMachine
     private var notificationTokens: [NSObjectProtocol] = []
     private var runRequested = false
@@ -861,6 +884,21 @@ enum TargetingSessionFactory {
     func reassertSessionDelegate() {
       arSession.delegate = self
       arSession.delegateQueue = sessionQueue
+    }
+
+    func setPreview(orientation: UIInterfaceOrientation, size: CGSize) {
+      guard orientation != .unknown, size.width > 0, size.height > 0 else { return }
+      sessionQueue.async { [weak self] in
+        guard let self else { return }
+        viewportSize = size
+        guard interfaceOrientation != orientation else { return }
+        interfaceOrientation = orientation
+        lastVisionFrameTimestamp = -.infinity
+        if isSessionRunning {
+          machine.sessionStarted(at: Date())
+          publish(machine.snapshot)
+        }
+      }
     }
 
     func start() async throws {
@@ -1072,48 +1110,53 @@ enum TargetingSessionFactory {
         }
       }
       let now = Date()
+      let capturedAt = now.addingTimeInterval(-max(0, ProcessInfo.processInfo.systemUptime - frame.timestamp))
       machine.cameraBecameReady(at: now)
-      machine.updateCameraRay(Self.cameraRay(from: frame, capturedAt: now), at: now)
+      machine.updateCameraRay(Self.cameraRay(from: frame, capturedAt: capturedAt), at: now)
       machine.tick(at: now)
-      publish(machine.snapshot)
-
-      // ARKit body tracking needs most of the body in frame and takes a while
-      // to acquire; Vision pose detection keeps targeting alive whenever no
-      // tracked body anchor exists.
-      if usesBodyTracking,
-        let observation = frame.anchors.compactMap({ $0 as? ARBodyAnchor })
-          .first(where: \.isTracked)
-          .flatMap({ Self.bodyObservation(from: $0, frame: frame, capturedAt: now) })
-      {
-        machine.ingest(observation, evaluatedAt: now)
+      guard interfaceOrientation != .unknown else {
         publish(machine.snapshot)
         return
       }
 
+      // ARKit body tracking needs most of the body in frame. Never pick one
+      // person from several, even if one happens to be nearer the crosshair.
+      if usesBodyTracking {
+        let bodies = frame.anchors.compactMap { $0 as? ARBodyAnchor }.filter(\.isTracked)
+        if bodies.count > 1 {
+          machine.noBodyObserved(capturedAt: capturedAt, evaluatedAt: now)
+          publish(machine.snapshot)
+          return
+        }
+        if let body = bodies.first, let observation = Self.bodyObservation(
+          from: body, frame: frame, capturedAt: capturedAt,
+          orientation: interfaceOrientation, viewportSize: viewportSize
+        ) {
+          machine.ingest(observation, evaluatedAt: now)
+          publish(machine.snapshot)
+          return
+        }
+      }
+      publish(machine.snapshot)
       guard !visionInFlight else { return }
       guard frame.timestamp - lastVisionFrameTimestamp >= thresholds.visionInterval else { return }
 
       visionInFlight = true
       lastVisionFrameTimestamp = frame.timestamp
-      let capturedAt = now
       let pixelBuffer = frame.capturedImage
-      let resolution = frame.camera.imageResolution
-      let portraitAspect =
-        resolution.width > 0 && resolution.height > 0
-        ? Double(min(resolution.width, resolution.height) / max(resolution.width, resolution.height))
-        : 0.75
+      let projection = VisionSightingProjection(
+        orientation: .init(interfaceOrientation), resolution: frame.camera.imageResolution,
+        intrinsics: frame.camera.intrinsics, cameraToWorld: frame.camera.transform)
       let requestGeneration = generation
 
       visionQueue.async { [weak self] in
         guard let self else { return }
-        let observation = detectPose(
-          in: pixelBuffer, capturedAt: capturedAt, imageAspect: portraitAspect
-        )
+        let observation = detectPose(in: pixelBuffer, capturedAt: capturedAt, projection: projection)
         sessionQueue.async { [weak self] in
-          guard let self else { return }
+          guard let self, requestGeneration == generation else { return }
           visionInFlight = false
-          guard requestGeneration == generation, runRequested, !isBackgrounded else { return }
-
+          guard runRequested, !isBackgrounded,
+            projection.orientation == .init(interfaceOrientation) else { return }
           let evaluatedAt = Date()
           if let observation {
             machine.ingest(observation, evaluatedAt: evaluatedAt)
@@ -1128,11 +1171,11 @@ enum TargetingSessionFactory {
     private func detectPose(
       in pixelBuffer: CVPixelBuffer,
       capturedAt: Date,
-      imageAspect: Double
+      projection: VisionSightingProjection
     ) -> TargetingObservation? {
       let handler = VNImageRequestHandler(
         cvPixelBuffer: pixelBuffer,
-        orientation: .right,
+        orientation: projection.orientation.imageOrientation,
         options: [:]
       )
       do {
@@ -1141,19 +1184,15 @@ enum TargetingSessionFactory {
         return nil
       }
 
-      return (poseRequest.results ?? [])
-        .compactMap {
-          Self.targetingCandidate(from: $0, capturedAt: capturedAt, imageAspect: imageAspect)
-        }
-        .max(by: { $0.score < $1.score })?
-        .observation
+      guard let poses = poseRequest.results, poses.count == 1, let pose = poses.first else { return nil }
+      return Self.targetingCandidate(from: pose, capturedAt: capturedAt, projection: projection)
     }
 
     private static func targetingCandidate(
       from pose: VNHumanBodyPoseObservation,
       capturedAt: Date,
-      imageAspect: Double
-    ) -> (observation: TargetingObservation, score: Double)? {
+      projection: VisionSightingProjection
+    ) -> TargetingObservation? {
       guard let points = try? pose.recognizedPoints(.all) else { return nil }
       let usablePoints = points.values.filter { $0.confidence >= 0.2 }
       guard usablePoints.count >= 3 else { return nil }
@@ -1222,29 +1261,20 @@ enum TargetingSessionFactory {
       let pose2D = TargetingPose2D(
         joints: poseJoints,
         bones: TargetingPose2D.visionBones,
-        imageAspect: imageAspect
+        imageAspect: projection.imageAspect
       )
 
-      let distanceFromCrosshair = hypot(bodyBounds.centerX - 0.5, bodyBounds.centerY - 0.5)
-      let crosshairProximity = max(0, 1 - distanceFromCrosshair / 0.71)
-      let score =
-        bodyConfidence * 0.55
-        + min(1, bodyBounds.area * 4) * 0.30
-        + crosshairProximity * 0.15
-
-      return (
-        TargetingObservation(
-          capturedAt: capturedAt,
-          bodyConfidence: bodyConfidence,
-          headConfidence: headConfidence,
-          torsoConfidence: torsoConfidence,
-          bodyBounds: bodyBounds,
-          torsoBounds: torsoRegion?.bounds,
-          headRegion: headRegion,
-          torsoRegion: torsoRegion,
-          pose2D: pose2D
-        ),
-        score
+      return TargetingObservation(
+        capturedAt: capturedAt,
+        bodyConfidence: bodyConfidence,
+        headConfidence: headConfidence,
+        torsoConfidence: torsoConfidence,
+        bodyBounds: bodyBounds,
+        torsoBounds: torsoRegion?.bounds,
+        headRegion: headRegion,
+        torsoRegion: torsoRegion,
+        skeleton: projection.skeleton(for: pose2D, confidence: bodyConfidence, capturedAt: capturedAt),
+        pose2D: pose2D
       )
     }
 
@@ -1307,7 +1337,9 @@ enum TargetingSessionFactory {
     static func bodyObservation(
       from anchor: ARBodyAnchor,
       frame: ARFrame,
-      capturedAt: Date
+      capturedAt: Date,
+      orientation: UIInterfaceOrientation,
+      viewportSize: CGSize
     ) -> TargetingObservation? {
       let requestedJoints: [(String, ARSkeleton.JointName)] = [
         ("head", .head), ("root", .root), ("leftShoulder", .leftShoulder),
@@ -1345,12 +1377,12 @@ enum TargetingSessionFactory {
         project: { point in
           let result = frame.camera.projectPoint(
             SIMD3<Float>(Float(point.x), Float(point.y), Float(point.z)),
-            orientation: .portrait,
-            viewportSize: CGSize(width: 1, height: 1)
+            orientation: orientation,
+            viewportSize: viewportSize
           )
           return NormalizedTargetingPoint(
-            x: min(1, max(0, Double(result.x))),
-            y: min(1, max(0, Double(result.y))),
+            x: min(1, max(0, Double(result.x / viewportSize.width))),
+            y: min(1, max(0, Double(result.y / viewportSize.height))),
             confidence: 1
           )
         },
@@ -1447,12 +1479,34 @@ enum TargetingSessionFactory {
 
   }
 
+  /// Use the window's actual interface rotation, including either landscape
+  /// direction when the phone lies flat or its orientation lock is enabled.
+  final class TargetingPreviewView: ARSCNView {
+    weak var targeting: ARVisionTargetingSession?
+    private var lastOrientation: UIInterfaceOrientation = .unknown
+    private var lastSize: CGSize = .zero
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      updateViewport()
+    }
+
+    func updateViewport() {
+      guard let orientation = window?.windowScene?.interfaceOrientation,
+        orientation != lastOrientation || bounds.size != lastSize else { return }
+      lastOrientation = orientation
+      lastSize = bounds.size
+      targeting?.setPreview(orientation: orientation, size: bounds.size)
+    }
+  }
+
   struct ARCameraPreview: UIViewRepresentable {
     let targeting: ARVisionTargetingSession
     let fxEngine: LaserFXEngine?
 
-    func makeUIView(context: Context) -> ARSCNView {
-      let view = ARSCNView(frame: .zero)
+    func makeUIView(context: Context) -> TargetingPreviewView {
+      let view = TargetingPreviewView(frame: .zero)
+      view.targeting = targeting
       view.session = targeting.arSession
       view.scene = SCNScene()
       view.automaticallyUpdatesLighting = false
@@ -1462,15 +1516,20 @@ enum TargetingSessionFactory {
       return view
     }
 
-    func updateUIView(_ view: ARSCNView, context: Context) {
+    func updateUIView(_ view: TargetingPreviewView, context: Context) {
       if view.session !== targeting.arSession {
+        view.targeting = targeting
         view.session = targeting.arSession
+        view.targeting?.setPreview(orientation: view.window?.windowScene?.interfaceOrientation ?? .unknown,
+          size: view.bounds.size)
       }
+      view.updateViewport()
       targeting.reassertSessionDelegate()
       fxEngine?.attach(to: view)
     }
 
-    static func dismantleUIView(_ view: ARSCNView, coordinator: Void) {
+    static func dismantleUIView(_ view: TargetingPreviewView, coordinator: Void) {
+      view.targeting = nil
       view.session = ARSession()
     }
   }
