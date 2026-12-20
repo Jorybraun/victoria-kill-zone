@@ -1,5 +1,13 @@
 # Build log
 
+## Quick Duel gameplay and release candidate — 2026-12-20
+
+Integration extended PR #146 after the live timing check. An independent read-through found that the guest socket could signal readiness before camera permission, a closed lobby subscription could strand a guest, and the firing ray could reference a previous camera pose. The updated app waits for a fresh normal camera frame on each phone, starts without detecting an opponent or scanning a room, resubscribes after silent lobby closure, and keeps the guest seat for the same code in memory. Runtime camera failure offers retry. Leaving cancels a concurrent retry. The targeting handoff reduced the Vision interval to 50 ms with at most one in-flight request. When a neck is missing, the observed shoulder segment can provide the upper torso.
+
+A local harness connected two real Swift lobby stores and realtime controllers to the live service on a Mac. It supplied deterministic camera frames and simulated shoulders. The first run joined, started, rejected empty space, and showed the first hit on both clients, then failed to reload while the server reported stale poses. Fire, shield and reload now send a newer camera pose before the command if the periodic update has not sent it yet. The second run passed host creation, guest join, both ready, one camera waiting for the other, automatic start, empty-view refusal, 100 to 66 health on both screens, 8 to 7 ammo, reload lock and refill, return fire, held fire, scoring and respawn. Neither run used physical cameras. Both clients disconnected after the test.
+
+The original deployment lacked the required Worker release metadata. Guarded deployment, a fresh admission probe and a signed TestFlight build for the merged commit are separate release steps. Physical tracking, cover, thermal behavior and haptics remain unverified until a two-phone trial.
+
 ## Quick Duel camera and sidearm — 2026-12-20
 
 Changed the native iPhone Quick Duel flow on top of `08c2729`. A player who already received a seat can resubscribe if the first snapshot fails. The preview and targeting now follow interface rotation. If ARKit lacks a tracked body, the Vision path uses the captured camera transform and requires a single observed pose, both shoulders and at least three confident landmarks. A missing lower body does not create a lower torso. The two-player limit, camera-only setup and server verdicts remain in place.

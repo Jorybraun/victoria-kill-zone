@@ -35,12 +35,16 @@ final class RealtimeArenaController: ObservableObject {
   @Published private(set) var now = Date()
   private var subscriptions: Set<AnyCancellable> = []
   private var cameraTask: Task<Void, Never>?
+  private var retryTask: Task<Void, Never>?
   private var pumpTask: Task<Void, Never>?
   private var triggerTask: Task<Void, Never>?
   private var startTask: Task<Void, Never>?
   private var stopTask: Task<Void, Never>?
   private var started = false
   private var cameraReady = false
+  private var firstFramePending = false
+  private var cameraLastLiveAt = Date.distantPast
+  private(set) var cameraPermissionDenied = false
   private var sceneActive = true
   private var generation = 0
   private var authorityEpoch: Int?
@@ -81,7 +85,8 @@ final class RealtimeArenaController: ObservableObject {
 
   var startPending: Bool {commands.contains(.start)}
   var displayAmmo: Int {commands.availableAmmo(localPlayer?.ammo ?? 0)}
-  var canOpenCameraSettings: Bool {message != nil && !cameraReady}
+  var canRetryCamera: Bool {started && message != nil && !cameraReady && !incompatibleRules}
+  var canOpenCameraSettings: Bool {canRetryCamera && cameraPermissionDenied}
   var localPlayer: CombatWire.Player? {snapshot?.players.first {$0.playerId == session.playerId}}
   var isHost: Bool {localPlayer?.role == "host"}
   var matchTimeMs: Double? {combat.matchTimeMs}
@@ -133,25 +138,51 @@ final class RealtimeArenaController: ObservableObject {
 
   private func performStart(token: Int) async {
     guard started, generation == token else {return}
-    combat.start(session: session)
-    if !sceneActive {combat.suspendConnection()}
+    cameraPermissionDenied = false
     let stream = targeting.snapshots()
-    cameraTask = Task { [weak self] in
-      for await value in stream {
-        guard !Task.isCancelled else {return}
-        self?.targetingSnapshot = value
-        self?.refreshAssociation(at: Date())
-      }
-    }
     do {try await targeting.start()} catch {
       guard token == generation else {return}
       diagnostics.record("camera", "start=failed reason=\(Self.cameraFailureReason(error))", at: Date())
-      message = "Camera access is required. Allow the camera in Settings, then retry."
+      if case TargetingSessionError.cameraPermissionDenied = error {
+        cameraPermissionDenied = true
+        message = "Camera access is required. Allow the camera in Settings, then retry."
+      } else {
+        message = "The rear camera could not start. Check that your device supports AR and try again."
+      }
       recordStageTransition()
       return
     }
     guard token == generation else {return}
     cameraReady = true
+    guard targeting.currentSnapshot.state != .cameraFailed else {
+      cameraFailed()
+      return
+    }
+    firstFramePending = true
+    cameraLastLiveAt = Date()
+    cameraTask = Task { [weak self] in
+      for await value in stream {
+        guard let self, !Task.isCancelled, token == generation else {return}
+        if value.state == .cameraFailed {
+          cameraFailed()
+          return
+        }
+        targetingSnapshot = value
+        let received = Date()
+        if sceneActive, let ray = value.cameraRay, RealtimeAssociationPolicy.fresh(ray.capturedAt, at: received) {
+          cameraLastLiveAt = received
+          // A connected socket is the opponent's ready signal. Wait for
+          // real camera frames, never a room scan or a detected opponent.
+          if firstFramePending {
+            firstFramePending = false
+            combat.start(session: session)
+          } else if combat.connectionSuspended && !incompatibleRules {
+            combat.retryConnection()
+          }
+        }
+        refreshAssociation(at: received)
+      }
+    }
     diagnostics.record("camera", "start=ok", at: Date())
     pumpTask = Task { [weak self] in
       while !Task.isCancelled {
@@ -161,11 +192,33 @@ final class RealtimeArenaController: ObservableObject {
     }
   }
 
+  private func cameraFailed() {
+    guard cameraReady, !incompatibleRules, stage != .finished else {return}
+    cameraReady = false
+    cameraTask?.cancel()
+    pumpTask?.cancel()
+    setTriggerHeld(false)
+    lastSubmittedPose = nil
+    lastPoseDate = nil
+    associatedBody = nil
+    combat.suspendConnection()
+    message = "Camera stopped. Retry to rejoin this duel."
+    diagnostics.record("camera", "live=lost", at: Date())
+    recordStageTransition()
+  }
+
   func stop() async {
+    retryTask?.cancel()
+    retryTask = nil
+    await stopSession()
+  }
+
+  private func stopSession() async {
     if let stopTask {await stopTask.value; return}
     guard started else {return}; started = false; cameraReady = false; generation += 1
     setTriggerHeld(false); cameraTask?.cancel(); cameraTask = nil; pumpTask?.cancel(); pumpTask = nil
     combat.stop(); diagnostics.flush(); authorityEpoch = nil
+    targetingSnapshot = .unavailable()
     associatedBody = nil; confirmedHits = []; lastSubmittedPose = nil; lastPoseDate = nil
     commands = RealtimeCommandState(); actionFeedback = nil; lastLocalFireAtMs = nil
     let pendingStart = startTask
@@ -186,18 +239,25 @@ final class RealtimeArenaController: ObservableObject {
     if !active {
       setTriggerHeld(false); associatedBody = nil
       combat.suspendConnection()
-    } else if started {
-      if combat.connectionSuspended {combat.retryConnection()}
+    } else if started && cameraReady {
+      cameraLastLiveAt = Date()
     }
   }
   func retryCamera() {
-    guard started, !cameraReady, !incompatibleRules else {return}
-    Task { [weak self] in
-      guard let self else {return}
-      await self.stop(); await self.start()
+    guard canRetryCamera, retryTask == nil else {return}
+    retryTask = Task { [weak self] in
+      guard let self, !Task.isCancelled else {return}
+      await self.stopSession()
+      guard !Task.isCancelled else {return}
+      self.retryTask = nil
+      await self.start()
     }
   }
-  func retryConnection() {setTriggerHeld(false); combat.retryConnection()}
+  func retryConnection() {
+    guard cameraReady, sceneActive, !firstFramePending, !incompatibleRules else {return}
+    setTriggerHeld(false)
+    combat.retryConnection()
+  }
   func diagnosticEvents() -> [MatchDiagnosticEvent] {
     let surfaces = targeting as? any LocalSurfaceDiagnosticsProviding
     let surfaceEvents = surfaces?.localSurfaceDiagnosticEvents() ?? []
@@ -214,11 +274,15 @@ final class RealtimeArenaController: ObservableObject {
     commands.queued(.start, id: id); objectWillChange.send()
   }
   func reload() {
-    guard eligibility.reload else {return}; setTriggerHeld(false)
+    guard eligibility.reload, let time = matchTimeMs, let ray = targetingSnapshot.cameraRay,
+      submitPose(for: ray, at: Date(), time: time) != nil else {return}
+    setTriggerHeld(false)
     if let id = combat.submit(.reload) {commands.queued(.reload, id: id); objectWillChange.send()}
   }
   func toggleShield() {
-    guard eligibility.shield, let pose = lastSubmittedPose else {return}; setTriggerHeld(false)
+    guard eligibility.shield, let time = matchTimeMs, let ray = targetingSnapshot.cameraRay,
+      let pose = submitPose(for: ray, at: Date(), time: time) else {return}
+    setTriggerHeld(false)
     let active = (localPlayer?.shield.activeUntilMs ?? 0) > (matchTimeMs ?? 0)
     if let id = combat.submit(.shield(active: !active, poseSequence: pose.sequence)) {commands.queued(.shield, id: id); objectWillChange.send()}
   }
@@ -228,15 +292,17 @@ final class RealtimeArenaController: ObservableObject {
     commands.queued(.slowField, id: id); objectWillChange.send()
   }
   func fireOnce() {
-    guard eligibility.fire, let pose = lastSubmittedPose, let time = matchTimeMs else {return}
+    let date = Date()
+    guard eligibility.fire, let time = matchTimeMs, let ray = targetingSnapshot.cameraRay,
+      let pose = submitPose(for: ray, at: date, time: time) else {return}
     let shotID = UUID().uuidString
-    guard let ray = targetingSnapshot.cameraRay, RealtimeAssociationPolicy.fresh(ray.capturedAt, at: Date()) else {return}
+    refreshAssociation(at: date)
     let origin = [ray.origin.x, ray.origin.y, ray.origin.z]
     let direction = [ray.direction.x, ray.direction.y, ray.direction.z]
     var observation: CombatWire.Observation?
     if let body = associatedBody {
       let colliders = RealtimeAssociationPolicy.colliders(body.skeleton)
-      let captured = time - Date().timeIntervalSince(body.skeleton.capturedAt) * 1000
+      let captured = time - date.timeIntervalSince(body.skeleton.capturedAt) * 1000
       if !colliders.isEmpty, captured >= 0 {
         observation = .init(targetPlayerId: body.association.playerID, capturedAtMs: captured,
           associationConfidence: body.association.confidence, uncertaintyMeters: 0.08, colliders: colliders)
@@ -306,20 +372,35 @@ final class RealtimeArenaController: ObservableObject {
     beginRound()
   }
   private func tick() {
-    guard started else {return}
+    guard started, cameraReady else {return}
     let date = Date(); now = date
+    if sceneActive, date.timeIntervalSince(cameraLastLiveAt) > (firstFramePending ? 12 : 5), stage != .finished {
+      cameraFailed()
+      return
+    }
     recordStageTransition(at: date)
     commands.tick(at: date); actionFeedback = commands.notice
     refreshAssociation(at: date)
     autoBeginIfReady()
     guard sceneActive, combat.canSubmitSpatialInput, let matchTimeMs else {return}
-    guard let ray = targetingSnapshot.cameraRay, ray.capturedAt != lastPoseDate,
-      let pose = RealtimePoseBuilder.pose(ray: ray, sequence: poseSequence + 1, matchTimeMs: matchTimeMs, now: date),
-      combat.submit(.pose(pose, observations: [])) != nil else {return}
+    guard let ray = targetingSnapshot.cameraRay else {return}
+    _ = submitPose(for: ray, at: date, time: matchTimeMs)
+  }
+
+  /// Fire and the periodic pump share one sequence. A new ray must carry
+  /// its own capture time and orientation before the server sees that shot.
+  private func submitPose(for ray: TargetingCameraRay, at date: Date, time: Double) -> CombatWire.Pose? {
+    guard RealtimeAssociationPolicy.fresh(ray.capturedAt, at: date) else {return nil}
+    if ray.capturedAt == lastPoseDate {return lastSubmittedPose}
+    guard ray.capturedAt > (lastPoseDate ?? .distantPast),
+      let pose = RealtimePoseBuilder.pose(ray: ray, sequence: poseSequence + 1, matchTimeMs: time, now: date),
+      combat.submit(.pose(pose, observations: [])) != nil else {return nil}
     poseSequence = pose.sequence; lastSubmittedPose = pose; lastPoseDate = ray.capturedAt
+    return pose
   }
   private func refreshAssociation(at date: Date) {
     if let snapshot, let skeleton = targetingSnapshot.skeleton,
+      !RealtimeAssociationPolicy.colliders(skeleton).isEmpty,
       let association = RealtimeAssociationPolicy.associateSighting(skeleton: skeleton,
         observationConfidence: targetingSnapshot.confidence, players: snapshot.players,
         localPlayerID: session.playerId, now: date) {

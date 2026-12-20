@@ -4,6 +4,38 @@ import XCTest
 
 @MainActor
 final class RealtimeLobbyIntegrationTests: XCTestCase {
+  func testGuestCanReopenTheSameCodeAfterReturningHomeWhileConnecting() async throws {
+    let client = ArenaLobbyClient()
+    let store = makeStore(client)
+    store.joinCode = "ABC123"
+    await store.performJoinDuel()
+    XCTAssertTrue(store.waitingForFirstSnapshot)
+    store.leave()
+    client.reopenSubscription()
+    store.joinCode = "ABC123"
+    await store.performJoinDuel()
+    client.emit(Self.snapshot(count: 2, geometry: QuickDuel.geometry))
+    try await until {if case .waiting = store.route {true} else {false}}
+    XCTAssertEqual(client.joins, 1)
+    store.leave()
+  }
+
+  func testGuestCatchesHostStartAfterLobbySubscriptionEndsCleanly() async throws {
+    let client = ArenaLobbyClient()
+    let store = makeStore(client)
+    store.joinCode = "ABC123"
+    await store.performJoinDuel()
+    client.emit(Self.snapshot(count: 2, geometry: QuickDuel.geometry))
+    try await until {if case .waiting = store.route {true} else {false}}
+    client.endSubscription()
+    try await until {store.syncStatus == .stale}
+    client.reopenSubscription()
+    client.emit(Self.snapshot(count: 2, phase: .running, serverNow: 120, geometry: QuickDuel.geometry))
+    try await until {store.realtimeArena != nil}
+    XCTAssertEqual(client.joins, 1)
+    store.leave()
+  }
+
   func testFailedFirstSubscriptionRetriesTheExistingSeat() async throws {
     let client = ArenaLobbyClient()
     let store = makeStore(client)

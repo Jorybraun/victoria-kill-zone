@@ -12,6 +12,9 @@ enum TargetingTrackingState: String, CaseIterable, Equatable, Sendable {
   case torsoLock = "TORSO LOCK"
   case trackingLost = "TRACKING LOST"
   case targetingUnavailable = "TARGETING UNAVAILABLE"
+  // Terminal ARSession failure only. Initial state, permission and temporary
+  // interruptions use targetingUnavailable and must not trigger a retry loop.
+  case cameraFailed = "CAMERA FAILED"
   case targetReacquired = "TARGET REACQUIRED"
 
   var displayText: String { rawValue }
@@ -352,7 +355,8 @@ struct TargetingThresholds: Equatable, Sendable {
   let aimStabilityDuration: TimeInterval
 
   init(
-    visionInterval: TimeInterval = 0.1,
+    // Leave processing time inside the 100 ms sighting freshness window.
+    visionInterval: TimeInterval = 0.05,
     poseStaleAfter: TimeInterval = 0.2,
     trackingLostAfter: TimeInterval = 0.35,
     returnToSearchingAfter: TimeInterval = 1.0,
@@ -536,7 +540,8 @@ struct TargetingStateMachine: Sendable {
   }
 
   mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date) {
-    guard lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
+    guard snapshot.state != .cameraFailed,
+      lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
       return
     }
     lastProcessedObservationAt = observation.capturedAt
@@ -597,13 +602,14 @@ struct TargetingStateMachine: Sendable {
   }
 
   mutating func updateCameraRay(_ ray: TargetingCameraRay, at date: Date) {
+    guard snapshot.state != .cameraFailed else { return }
     cameraRay = ray
     rebuildSnapshot(state: snapshot.state, at: date)
   }
 
   mutating func tick(at date: Date) {
     switch snapshot.state {
-    case .cameraStarting, .targetingUnavailable:
+    case .cameraStarting, .targetingUnavailable, .cameraFailed:
       return
     case .searching where lastValidObservation == nil:
       return
@@ -632,13 +638,13 @@ struct TargetingStateMachine: Sendable {
     }
   }
 
-  mutating func sessionBecameUnavailable(at date: Date) {
+  mutating func sessionBecameUnavailable(at date: Date, cameraFailed: Bool = false) {
     lastValidObservation = nil
     lastProcessedObservationAt = nil
     cameraRay = nil
     hasLockedTarget = false
     resetAimTracking()
-    transition(to: .targetingUnavailable, at: date)
+    transition(to: cameraFailed ? .cameraFailed : .targetingUnavailable, at: date)
   }
 
   private mutating func updateAimTracking(
@@ -893,6 +899,7 @@ enum TargetingSessionFactory {
         viewportSize = size
         guard interfaceOrientation != orientation else { return }
         interfaceOrientation = orientation
+        generation += 1
         lastVisionFrameTimestamp = -.infinity
         if isSessionRunning {
           machine.sessionStarted(at: Date())
@@ -947,7 +954,6 @@ enum TargetingSessionFactory {
           lifecycleGeneration += 1
           runRequested = false
           generation += 1
-          visionInFlight = false
           arSession.pause()
           isSessionRunning = false
           machine.sessionBecameUnavailable(at: Date())
@@ -968,7 +974,6 @@ enum TargetingSessionFactory {
           lifecycleGeneration += 1
           runRequested = false
           generation += 1
-          visionInFlight = false
           arSession.pause()
           isSessionRunning = false
           machine.sessionBecameUnavailable(at: Date())
@@ -1015,8 +1020,8 @@ enum TargetingSessionFactory {
       sessionQueue.async { [weak self] in
         guard let self else { return }
         isBackgrounded = true
+        guard machine.snapshot.state != .cameraFailed else { return }
         generation += 1
-        visionInFlight = false
         arSession.pause()
         isSessionRunning = false
         machine.sessionBecameUnavailable(at: Date())
@@ -1029,7 +1034,8 @@ enum TargetingSessionFactory {
       sessionQueue.async { [weak self] in
         guard let self else { return }
         isBackgrounded = false
-        guard runRequested, !isSessionRunning else { return }
+        guard runRequested, !isSessionRunning,
+          AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         startWorldTracking(resetTracking: false)
       }
     }
@@ -1037,7 +1043,6 @@ enum TargetingSessionFactory {
     private func startWorldTracking(resetTracking: Bool) {
       guard runRequested, !isBackgrounded, !isSessionRunning else { return }
       generation += 1
-      visionInFlight = false
       lastVisionFrameTimestamp = -Double.infinity
       machine.sessionStarted(at: Date())
       publish(machine.snapshot)
@@ -1111,6 +1116,16 @@ enum TargetingSessionFactory {
       }
       let now = Date()
       let capturedAt = now.addingTimeInterval(-max(0, ProcessInfo.processInfo.systemUptime - frame.timestamp))
+      guard case .normal = frame.camera.trackingState else {
+        // Don't send a limited ARKit transform to combat as a normal pose.
+        // Invalidate any Vision callback still working on the previous frame.
+        if machine.snapshot.state != .targetingUnavailable {
+          generation += 1
+          machine.sessionBecameUnavailable(at: now)
+          publish(machine.snapshot)
+        }
+        return
+      }
       machine.cameraBecameReady(at: now)
       machine.updateCameraRay(Self.cameraRay(from: frame, capturedAt: capturedAt), at: now)
       machine.tick(at: now)
@@ -1153,9 +1168,11 @@ enum TargetingSessionFactory {
         guard let self else { return }
         let observation = detectPose(in: pixelBuffer, capturedAt: capturedAt, projection: projection)
         sessionQueue.async { [weak self] in
-          guard let self, requestGeneration == generation else { return }
+          guard let self else { return }
+          // Only completion releases the in-flight request. Rotation, retry
+          // and suspension invalidate results without queuing more buffers.
           visionInFlight = false
-          guard runRequested, !isBackgrounded,
+          guard requestGeneration == generation, runRequested, !isBackgrounded,
             projection.orientation == .init(interfaceOrientation) else { return }
           let evaluatedAt = Date()
           if let observation {
@@ -1409,17 +1426,20 @@ enum TargetingSessionFactory {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-      recordLocalSurfaceSummary(at: Date())
+      // A fatal error can also follow an interruption, when frames have stopped.
+      guard runRequested, !isBackgrounded else { return }
       generation += 1
-      visionInFlight = false
+      lifecycleGeneration += 1
+      runRequested = false
       isSessionRunning = false
-      machine.sessionBecameUnavailable(at: Date())
+      machine.sessionBecameUnavailable(at: Date(), cameraFailed: true)
       publish(machine.snapshot)
+      recordLocalSurfaceSummary(at: Date())
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+      guard runRequested, isSessionRunning else { return }
       generation += 1
-      visionInFlight = false
       isSessionRunning = false
       machine.sessionBecameUnavailable(at: Date())
       publish(machine.snapshot)
@@ -1485,6 +1505,11 @@ enum TargetingSessionFactory {
     weak var targeting: ARVisionTargetingSession?
     private var lastOrientation: UIInterfaceOrientation = .unknown
     private var lastSize: CGSize = .zero
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      updateViewport()
+    }
 
     override func layoutSubviews() {
       super.layoutSubviews()
@@ -1573,10 +1598,11 @@ enum TargetingSessionFactory {
         }
         lock.lock()
         continuations[id] = continuation
-        let initialSnapshot = current
+        // The stream is still being constructed, so no consumer or termination
+        // handler is active. Seed it before a concurrent failure can publish.
+        continuation.yield(current)
         lock.unlock()
 
-        continuation.yield(initialSnapshot)
         continuation.onTermination = { [weak self] _ in
           self?.removeContinuation(id)
         }

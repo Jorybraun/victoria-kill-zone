@@ -375,7 +375,7 @@ struct RealtimeArenaView: View {
       if controller.connectionIssue != nil || controller.stage == .reconnecting || (controller.stage == .paused && !controller.combat.clockReady) {
         Button("Retry connection", action: controller.retryConnection).buttonStyle(VKZSecondaryButtonStyle())
       }
-      if controller.stage == .unavailable && controller.canOpenCameraSettings && !controller.incompatibleRules {
+      if controller.stage == .unavailable && controller.canRetryCamera {
         Button(RealtimeArenaPresentation.Sighting.retryTrackingTitle, action: controller.retryCamera)
           .buttonStyle(VKZSecondaryButtonStyle())
       }

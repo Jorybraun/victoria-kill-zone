@@ -66,6 +66,9 @@ final class LobbyStore: ObservableObject {
 
   private var stateMachine: LobbyStateMachine
   private var session: PlayerSession?
+  // The lobby issues a guest seat only once. Keep one in memory across
+  // navigation so reopening the same code cannot consume another seat.
+  private var recentGuest: PlayerSession?
   private var latestSnapshot: MatchSnapshot?
   private var actionTask: Task<Void, Never>?
   private var snapshotTask: Task<Void, Never>?
@@ -412,11 +415,16 @@ final class LobbyStore: ObservableObject {
 
     operation = .joining
     errorMessage = nil
+    if let recentGuest, recentGuest.code == code {
+      beginSession(recentGuest)
+      return
+    }
     do {
       let newSession = try await environment.gameSessionClient.joinDuel(
         JoinDuelRequest(displayName: name, code: code)
       )
       guard !Task.isCancelled else { return }
+      recentGuest = newSession
       beginSession(newSession)
     } catch {
       guard !Task.isCancelled else { return }
@@ -505,12 +513,15 @@ final class LobbyStore: ObservableObject {
   private func startSnapshotSubscription(for expectedSession: PlayerSession) {
     let client = environment.gameSessionClient
     snapshotTask = Task { [weak self] in
+      guard !Task.isCancelled, self?.session == expectedSession else {return}
       do {
         for try await snapshot in client.snapshots(for: expectedSession) {
           guard !Task.isCancelled else { return }
           self?.receive(snapshot, for: expectedSession)
         }
-        guard !Task.isCancelled, self?.latestSnapshot == nil else { return }
+        guard !Task.isCancelled, self?.session == expectedSession,
+          self?.latestSnapshot?.match.phase != .finished,
+          self?.latestSnapshot?.match.phase != .cancelled else { return }
         self?.subscriptionFailed(GameSessionClientError.invalidSnapshot, for: expectedSession)
       } catch {
         guard !Task.isCancelled else { return }
@@ -554,6 +565,9 @@ final class LobbyStore: ObservableObject {
     snapshotRetryTask?.cancel()
     snapshotRetryTask = nil
     latestSnapshot = snapshot
+    if recentGuest == expectedSession, snapshot.match.phase == .finished || snapshot.match.phase == .cancelled {
+      recentGuest = nil
+    }
     latestAppliedServerNow = snapshot.serverNow
     lastSyncAt = receivedAt
     route = Self.route(for: snapshot, receivedAt: receivedAt)

@@ -460,6 +460,39 @@ final class TargetingStateMachineTests: XCTestCase {
     XCTAssertEqual(machine.snapshot.poseObservedAt, time(0.1))
   }
 
+  func testCameraFailureClearsEvidenceUntilExplicitRestart() {
+    var machine = readyMachine()
+    let ray = TargetingCameraRay(origin: .init(x: 0, y: 1, z: 0),
+      direction: .init(x: 0, y: 0, z: -1), capturedAt: time(0.07))
+    let skeleton = TargetingSkeleton(joints: [], bones: [], capturedAt: time(0.06))
+    machine.updateCameraRay(ray, at: time(0.07))
+    machine.ingest(observation(at: 0.06, bodyConfidence: 0.9, torsoConfidence: 0.9, skeleton: skeleton),
+      evaluatedAt: time(0.07))
+    XCTAssertEqual(machine.snapshot.skeleton, skeleton)
+    machine.sessionBecameUnavailable(at: time(0.08), cameraFailed: true)
+    XCTAssertEqual(machine.snapshot.state, .cameraFailed)
+    XCTAssertNil(machine.snapshot.cameraRay)
+    XCTAssertNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.poseObservedAt)
+
+    machine.updateCameraRay(ray, at: time(0.09))
+    machine.ingest(observation(at: 0.075, bodyConfidence: 0.9, skeleton: skeleton), evaluatedAt: time(0.1))
+    machine.tick(at: time(0.11))
+    XCTAssertEqual(machine.snapshot.state, .cameraFailed)
+    XCTAssertNil(machine.snapshot.cameraRay)
+    XCTAssertNil(machine.snapshot.skeleton)
+
+    machine.sessionStarted(at: time(0.12))
+    machine.cameraBecameReady(at: time(0.13))
+    XCTAssertEqual(machine.snapshot.state, .searching)
+    machine.sessionBecameUnavailable(at: time(0.14))
+    XCTAssertEqual(machine.snapshot.state, .targetingUnavailable)
+  }
+
+  func testVisionSamplingLeavesTimeForInferenceInsideSightingWindow() {
+    XCTAssertEqual(TargetingThresholds.phaseZero.visionInterval, 0.05)
+  }
+
   func testUnavailableClearsPoseAndCameraRay() {
     var machine = readyMachine()
     machine.ingest(
