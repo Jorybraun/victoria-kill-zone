@@ -561,10 +561,12 @@ struct TargetingStateMachine: Sendable {
       observation.skeleton = skeleton
       observation.sightingConfidence = agreement.confidence
     }
-    ingest(observation, evaluatedAt: date)
+    // Only Quick Duel's measured colliders may benefit from the upper-body
+    // fallback. A low whole-pose score cannot authorize a classic 2D claim.
+    ingest(observation, evaluatedAt: date, allowAimClaim: candidate.bodyConfidence >= thresholds.bodyConfidence)
   }
 
-  mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date) {
+  mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date, allowAimClaim: Bool = true) {
     guard snapshot.state != .cameraFailed,
       lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
       return
@@ -580,7 +582,9 @@ struct TargetingStateMachine: Sendable {
     }
 
     let aimCandidate: (zone: TargetingHitZone, confidence: Double)?
-    if let zone3D = observation.aimZone3D {
+    if !allowAimClaim {
+      aimCandidate = nil
+    } else if let zone3D = observation.aimZone3D {
       let headIsConfident =
         observation.headConfidence.map { $0 >= thresholds.headConfidence } ?? true
       aimCandidate =

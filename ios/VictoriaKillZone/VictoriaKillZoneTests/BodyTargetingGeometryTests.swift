@@ -205,6 +205,7 @@ final class BodyTargetingGeometryTests: XCTestCase {
     XCTAssertEqual(machine.snapshot.confidence, 0.49)
     observe(0.06)
     XCTAssertNotNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.aimClaim, "Weak whole-pose bounds cannot grant a classic limb hit")
     XCTAssertNil(machine.snapshot.skeleton?.position(of: "leftHand"))
     observe(0.12, neck: 0.44)
     XCTAssertNil(machine.snapshot.pose2D)
