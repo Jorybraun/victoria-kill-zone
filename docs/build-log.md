@@ -1,5 +1,13 @@
 # Build log
 
+## Quick Duel server arrival timing — 2026-12-20
+
+Integration owns the combat simulation, Worker cadence and room, related tests and this log. Guarded release of `8c0df78` passed health, ticket, authenticated socket and projection verification. The live replay showed intermittent stale camera updates, including a missed reload and shot. A 50 ms tick can charge nearly half the 100 ms freshness budget after the socket already received the command.
+
+The Worker now stamps receipt in match time before simulation processing. Pose age at admission, the action's tracking check and the specific firing pose use that timestamp. Only timestamps in the assigned tick are used. Fixed-step simulation time still controls the future-input boundary, cooldowns, damage and reload duration. No client or protocol change.
+
+33 simulation and 24 Worker tests passed, including the exact 100 ms boundary, invalid receipt times, catch-up intervals, stale firing pose with a newer sample and same-tick tracking loss. This change cannot compensate for network delay before receipt. Two-phone camera and network measurements remain open.
+
 ## Quick Duel tracking and results follow-up — 2026-12-20
 
 Targeting accepted the Vision geometry, session and geometry-test handoff. A stable neck can now corroborate both shoulders while the head moves. The unstable head is excluded from hits. Weak unrelated landmarks no longer veto a qualifying upper body. The same 13-second recording at 15 samples/s produced 91 eligible frames on the right and 33 on the left, including transitions and eliminations.

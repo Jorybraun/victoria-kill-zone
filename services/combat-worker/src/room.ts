@@ -22,7 +22,7 @@ const IDLE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const ALARM_CHECK_MS = 30_000;
 const EVENTS_PER_MESSAGE = 16;
 const encoder = new TextEncoder();
-type PendingCommand = { command: AuthenticatedCommand; fingerprint: string; tick: number };
+type PendingCommand = { command: AuthenticatedCommand; fingerprint: string; tick: number; receivedAtMatchMs: number };
 
 /** One authoritative room. Convex owns admission; it never receives combat writes here. */
 export class CombatRoom extends DurableObject<Env> {
@@ -276,6 +276,7 @@ export class CombatRoom extends DurableObject<Env> {
       return;
     }
     this.pending.push({ command: { ...envelope, playerId: connection.playerId }, fingerprint,
+      receivedAtMatchMs: this.cadence.inputMatchTime(snapshot.matchTimeMs, receivedAtMs),
       tick: this.cadence.inputTick(snapshot.tick, receivedAtMs) });
     this.scheduleTick();
   }
@@ -311,7 +312,11 @@ export class CombatRoom extends DurableObject<Env> {
     const nextTick = this.simulation.snapshot().tick + 1;
     const pending = this.pending.filter(item => item.tick <= nextTick);
     const candidate = this.simulation.fork();
-    const events = candidate.advance(pending.map((item) => item.command));
+    // Only the socket handler supplies receipt time. Keep it out of the wire
+    // envelope, its replay fingerprint and the durable command result.
+    const events = candidate.advance(pending.map(item => ({
+      ...item.command, receivedAtMatchMs: item.receivedAtMatchMs,
+    })));
     const committed = await this.commitCandidate(candidate, events, pending);
     this.pending = this.pending.filter(item => item.tick > nextTick);
     // Preserve the ideal cadence. Small scheduler delays are caught up with
