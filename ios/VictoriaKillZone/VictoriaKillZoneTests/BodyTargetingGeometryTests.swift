@@ -127,11 +127,74 @@ final class BodyTargetingGeometryTests: XCTestCase {
     for x in [Double.nan, -0.1, 0.55] {
       XCTAssertNil(camera.skeleton(for: upperBody(leftX: x), confidence: 1, capturedAt: capturedAt))
     }
-    XCTAssertNil(camera.skeleton(for: upperBody(shoulderConfidence: 0.79), confidence: 1, capturedAt: capturedAt))
+    XCTAssertNil(camera.skeleton(for: upperBody(shoulderConfidence: 0.44), confidence: 1, capturedAt: capturedAt))
     var invalid = matrix_identity_float4x4
     invalid.columns.0.x = .nan
     XCTAssertNil(projection(.portrait, transform: invalid)
       .skeleton(for: upperBody(), confidence: 1, capturedAt: capturedAt))
+  }
+
+  func testVisionRequiresTheSameThirdLandmarkAndRejectsSwappedShoulders() {
+    let camera = projection(.landscapeRight)
+    let pose = upperBody()
+    func without(_ key: String) -> TargetingPose2D {
+      .init(joints: pose.joints.filter { $0.key != key }, bones: pose.bones, imageAspect: pose.imageAspect)
+    }
+    XCTAssertNil(camera.agreement(between: without("nose"), and: without("neck")))
+    XCTAssertNil(camera.agreement(between: without("leftShoulder"), and: pose))
+    var swapped = pose.joints
+    swapped["rightShoulder"] = pose.joints["leftShoulder"]
+    swapped["leftShoulder"] = pose.joints["rightShoulder"]
+    XCTAssertEqual(camera.agreement(between: pose, and:
+      .init(joints: swapped, bones: pose.bones, imageAspect: pose.imageAspect)), 0)
+  }
+
+  func testVisionUsesConsecutiveMeasuredShouldersWithoutCarryingJointsForward() throws {
+    let camera = projection(.landscapeRight)
+    var machine = TargetingStateMachine(now: capturedAt)
+    machine.sessionStarted(at: capturedAt)
+    func observe(_ time: Double, x: Double = 0.45, shoulder: Double = 0.71, nose: Double = 0.82) {
+      let now = capturedAt.addingTimeInterval(time)
+      let pose = TargetingPose2D(joints: [
+        "leftShoulder": .init(x: x, y: 0.5, confidence: shoulder),
+        "rightShoulder": .init(x: 0.55, y: 0.5, confidence: 0.74),
+        "neck": .init(x: 0.5, y: 0.5, confidence: 0.67),
+        "nose": .init(x: 0.5, y: 0.6, confidence: nose),
+        "leftWrist": .init(x: 0.3, y: 0.4, confidence: 0.24)
+      ], bones: TargetingPose2D.visionBones, imageAspect: 2)
+      machine.ingestVision(.init(capturedAt: now, bodyConfidence: 0.67, torsoConfidence: nil,
+        bodyBounds: .init(minX: 0.3, minY: 0.4, width: 0.25, height: 0.2), torsoBounds: nil,
+        pose2D: pose), projection: camera, evaluatedAt: now)
+    }
+    observe(0)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.06, x: 0.44)
+    XCTAssertEqual(machine.snapshot.confidence, 0.9, accuracy: 0.001)
+    let body = try XCTUnwrap(machine.snapshot.skeleton)
+    XCTAssertEqual(body.capturedAt, capturedAt.addingTimeInterval(0.06))
+    XCTAssertNotNil(body.position(of: "head"))
+    XCTAssertNil(body.position(of: "leftHand"))
+    observe(0.12, nose: 0.59)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.skeleton?.position(of: "head"))
+    observe(0.18, shoulder: 0.44)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.24)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.30, x: 0.40)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.45, x: 0.40)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.51, x: 0.40)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    let empty = capturedAt.addingTimeInterval(0.53)
+    machine.noBodyObserved(capturedAt: empty, evaluatedAt: empty)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.57, x: 0.40)
+    XCTAssertNil(machine.snapshot.skeleton)
+    machine.sessionBecameUnavailable(at: capturedAt.addingTimeInterval(0.58))
+    observe(0.63, x: 0.40)
+    XCTAssertNil(machine.snapshot.skeleton)
   }
 
   private func projection(_ orientation: VisionSightingProjection.Orientation,

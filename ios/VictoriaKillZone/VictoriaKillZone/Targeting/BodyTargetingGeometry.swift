@@ -241,8 +241,10 @@ struct VisionSightingProjection: Sendable {
     }
   }
 
-  private func raySlope(for point: NormalizedTargetingPoint) -> SIMD2<Double>? {
-    guard (0.8...1).contains(point.confidence), (0...1).contains(point.x),
+  private func raySlope(for point: NormalizedTargetingPoint, head: Bool = false) -> SIMD2<Double>? {
+    let thresholds = TargetingThresholds.phaseZero
+    let minimum = head ? thresholds.headConfidence : thresholds.torsoConfidence
+    guard (minimum...1).contains(point.confidence), (0...1).contains(point.x),
       (0...1).contains(point.y), resolution.width > 0, resolution.height > 0
     else { return nil }
     let sensor = orientation.sensorPoint(point)
@@ -254,10 +256,35 @@ struct VisionSightingProjection: Sendable {
     return SIMD2((sensor.x * Double(resolution.width) - cx) / fx, (cy - sensor.y * Double(resolution.height)) / fy)
   }
 
+  /// Joint scores locate individual features. Score the association separately
+  /// by how closely the same upper body was observed in two adjacent frames.
+  /// At 0.8 each feature moved at most 20% of the smaller shoulder span.
+  func agreement(between previous: TargetingPose2D, and current: TargetingPose2D) -> Double? {
+    func location(_ key: String, in pose: TargetingPose2D) -> SIMD2<Double>? {
+      guard let point = pose.joints[key] else { return nil }
+      return raySlope(for: point, head: key == "nose")
+    }
+    guard let left = location("leftShoulder", in: current),
+      let right = location("rightShoulder", in: current),
+      let oldLeft = location("leftShoulder", in: previous),
+      let oldRight = location("rightShoulder", in: previous)
+    else { return nil }
+    let span = min(simd_distance(left, right), simd_distance(oldLeft, oldRight))
+    guard span.isFinite, span > 0 else { return nil }
+    for key in ["nose", "neck"] {
+      guard let point = location(key, in: current), let oldPoint = location(key, in: previous)
+      else { continue }
+      let drift = max(simd_distance(left, oldLeft), simd_distance(right, oldRight),
+        simd_distance(point, oldPoint))
+      return max(0, 1 - drift / span)
+    }
+    return nil
+  }
+
   func skeleton(for pose: TargetingPose2D, confidence: Double, capturedAt: Date) -> TargetingSkeleton? {
     guard (0.8...1).contains(confidence),
-      let left = pose.joints["leftShoulder"].flatMap(raySlope),
-      let right = pose.joints["rightShoulder"].flatMap(raySlope)
+      let leftPoint = pose.joints["leftShoulder"], let left = raySlope(for: leftPoint),
+      let rightPoint = pose.joints["rightShoulder"], let right = raySlope(for: rightPoint)
     else { return nil }
     let width = simd_distance(left, right)
     guard width.isFinite, width > 0 else { return nil }
@@ -278,7 +305,8 @@ struct VisionSightingProjection: Sendable {
     var joints: [TargetingSkeletonJoint] = []
     var measured: Set<String> = []
     for (source, name) in names {
-      guard let slope = pose.joints[source].flatMap(raySlope) else { continue }
+      guard let measuredPoint = pose.joints[source],
+        let slope = raySlope(for: measuredPoint, head: source == "nose") else { continue }
       let point = cameraToWorld * SIMD4<Float>(
         Float(slope.x * depth), Float(slope.y * depth), -Float(depth), 1)
       guard point.x.isFinite, point.y.isFinite, point.z.isFinite, point.w == 1 else { return nil }

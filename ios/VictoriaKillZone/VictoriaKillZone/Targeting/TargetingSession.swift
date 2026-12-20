@@ -312,7 +312,8 @@ struct TargetingObservation: Equatable, Sendable {
   let headRegion: NormalizedTargetingEllipse?
   let torsoRegion: NormalizedTargetingPolygon?
   let aimZone3D: TargetingHitZone?
-  let skeleton: TargetingSkeleton?
+  fileprivate(set) var skeleton: TargetingSkeleton?
+  fileprivate(set) var sightingConfidence: Double?
   let pose2D: TargetingPose2D?
 
   init(
@@ -539,6 +540,24 @@ struct TargetingStateMachine: Sendable {
     transition(to: .searching, at: date)
   }
 
+  mutating func ingestVision(
+    _ candidate: TargetingObservation, projection: VisionSightingProjection, evaluatedAt date: Date
+  ) {
+    var observation = candidate
+    // The snapshot exposes a previous 2D pose only for uninterrupted Vision
+    // observations. Empty/ambiguous frames, AR takeover and resets clear it.
+    if let previous = snapshot.pose2D, let last = snapshot.poseObservedAt,
+      candidate.capturedAt > last, candidate.capturedAt.timeIntervalSince(last) <= 0.1,
+      let pose = candidate.pose2D,
+      let agreement = projection.agreement(between: previous, and: pose),
+      let skeleton = projection.skeleton(for: pose, confidence: agreement, capturedAt: candidate.capturedAt)
+    {
+      observation.skeleton = skeleton
+      observation.sightingConfidence = agreement
+    }
+    ingest(observation, evaluatedAt: date)
+  }
+
   mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date) {
     guard snapshot.state != .cameraFailed,
       lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
@@ -723,7 +742,7 @@ struct TargetingStateMachine: Sendable {
       state: state,
       bodyDetected: reportsBody,
       torsoDetected: reportsTorso,
-      confidence: reportsBody ? (observation?.bodyConfidence ?? 0) : 0,
+      confidence: reportsBody ? (observation?.sightingConfidence ?? observation?.bodyConfidence ?? 0) : 0,
       observedAt: date,
       poseObservedAt: observation?.capturedAt,
       bodyBounds: observation?.bodyBounds,
@@ -1176,7 +1195,7 @@ enum TargetingSessionFactory {
             projection.orientation == .init(interfaceOrientation) else { return }
           let evaluatedAt = Date()
           if let observation {
-            machine.ingest(observation, evaluatedAt: evaluatedAt)
+            machine.ingestVision(observation, projection: projection, evaluatedAt: evaluatedAt)
           } else {
             machine.noBodyObserved(capturedAt: capturedAt, evaluatedAt: evaluatedAt)
           }
@@ -1290,7 +1309,6 @@ enum TargetingSessionFactory {
         torsoBounds: torsoRegion?.bounds,
         headRegion: headRegion,
         torsoRegion: torsoRegion,
-        skeleton: projection.skeleton(for: pose2D, confidence: bodyConfidence, capturedAt: capturedAt),
         pose2D: pose2D
       )
     }
