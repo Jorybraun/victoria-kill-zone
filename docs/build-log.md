@@ -1,5 +1,15 @@
 # Build log
 
+## Quick Duel Vision replay — 2026-12-20
+
+Integration handed the follow-up to iOS targeting for the Vision projection, session and geometry tests. The previous synthetic match supplied a complete skeleton, skipping landmark detection. On a Mac, a temporary harness sampled each half of `pitch/assets/pew-pew-dual-pov.mp4` once per second. Vision reported one person at 46 of 156 timestamps. All 46 had average point confidence below 0.8. The previous fallback produced no eligible skeletons.
+
+The new path checks the spec's zone thresholds for individual points. It measures agreement of both shoulders and a common nose or neck across two consecutive detections up to 100 ms apart. At least 0.8 agreement is required. Only the current frame supplies the joints. Neither the multiplayer association gate nor the server changed.
+
+With the preceding frame 2/30 s earlier, the same timestamps produced 15 eligible skeletons (11 right, 4 left). A separate continuous replay of seconds 19 through 32 at 15 samples/s produced 89 of 195 on the right and 33 of 195 on the left. The source has camera motion, game overlays, respawn screens and periods without a person. These counts are diagnostic, not accuracy estimates. The harness ran the Vision pose request, candidate conversion, targeting state machine, freshness and collider checks with synthetic intrinsics and a fixed camera transform. All 11 geometry tests passed locally.
+
+Physical phone capture, ARKit tracking in motion and two-device play remain unverified. Test both phones in landscape with the opponent visible, out of frame, behind cover and visible again.
+
 ## Quick Duel gameplay and release candidate — 2026-12-20
 
 Integration extended PR #146 after the live timing check. An independent read-through found that the guest socket could signal readiness before camera permission, a closed lobby subscription could strand a guest, and the firing ray could reference a previous camera pose. The updated app waits for a fresh normal camera frame on each phone, starts without detecting an opponent or scanning a room, resubscribes after silent lobby closure, and keeps the guest seat for the same code in memory. Runtime camera failure offers retry. Leaving cancels a concurrent retry. The targeting handoff reduced the Vision interval to 50 ms with at most one in-flight request. When a neck is missing, the observed shoulder segment can provide the upper torso.
