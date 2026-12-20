@@ -51,6 +51,15 @@ enum RealtimeAssociationPolicy {
         distance(a, b) >= 0.02, distance(a, b) <= 3 else {continue}
       result.append(.init(id: id, kind: "capsule", zone: zone, center: nil, a: values(a), b: values(b), radius: radius))
     }
+    // Both shoulders may be visible when the neck or hips are occluded. Do not
+    // extend this short observed segment down behind the furniture.
+    if !result.contains(where: { $0.zone == .torso }),
+      let a = skeleton.position(of: "left_arm_joint"),
+      let b = skeleton.position(of: "right_arm_joint"),
+      valid(a), valid(b), (0.12...0.75).contains(distance(a, b)) {
+      result.append(.init(id: "torso", kind: "capsule", zone: .torso,
+        center: nil, a: values(a), b: values(b), radius: 0.075))
+    }
     return result
   }
 

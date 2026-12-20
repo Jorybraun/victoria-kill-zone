@@ -14,6 +14,7 @@ struct RealtimeArenaView: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.openURL) private var openURL
   @StateObject private var fx = LaserFXEngine()
+  @State private var lastShot = Date.distantPast
   @State private var hitUntil = Date.distantPast
   @State private var damageUntil = Date.distantPast
   @State private var confirmedTargetID: String?
@@ -24,14 +25,16 @@ struct RealtimeArenaView: View {
   var body: some View {
     ZStack {
       camera.ignoresSafeArea()
-      LinearGradient(colors: [.black.opacity(0.3), .clear, .black.opacity(0.35)], startPoint: .top, endPoint: .bottom)
-        .ignoresSafeArea().allowsHitTesting(false)
-      targetCue
-      if controller.now < damageUntil {
-        RoundedRectangle(cornerRadius: 30).stroke(VKZPalette.danger.opacity(0.85), lineWidth: reduceMotion ? 8 : 15)
-          .ignoresSafeArea().allowsHitTesting(false)
+      if controller.stage == .running {
+        sidearm
+        reticle.allowsHitTesting(false)
       }
-      reticle.allowsHitTesting(false)
+      if controller.stage == .finished {
+        Color(red: 0.025, green: 0.054, blue: 0.11).opacity(0.93).ignoresSafeArea()
+      }
+      if controller.now < damageUntil {
+        damageFlash
+      }
       hud.disabled(menuPresented)
     }
     .foregroundStyle(VKZPalette.text)
@@ -74,7 +77,12 @@ struct RealtimeArenaView: View {
       fx.updateSkeleton(body?.skeleton, zone: confirmedZone)
     }
     .onChange(of: controller.localShotSequence) {_, _ in
-      guard scenePhase == .active else {return}; fx.predictMuzzle()
+      guard scenePhase == .active else {return}
+      lastShot = Date()
+      fx.fireSidearm()
+    }
+    .onChange(of: reloadCue) {_, cue in
+      if scenePhase == .active, let cue {fx.reloadSidearm(seated: cue)}
     }
     .onChange(of: controller.actionFeedback) {_, feedback in
       #if os(iOS)
@@ -87,7 +95,7 @@ struct RealtimeArenaView: View {
       guard scenePhase == .active else {return}
       for hit in hits {
         if hit.incoming {
-          damageUntil = Date().addingTimeInterval(0.25)
+          damageUntil = Date().addingTimeInterval(0.36)
           fx.renderIncomingLaser(from: nil, hit: true, renderTracer: false)
         } else {
           hitUntil = Date().addingTimeInterval(0.28)
@@ -143,129 +151,155 @@ struct RealtimeArenaView: View {
     #endif
   }
 
+  private var time: Double {controller.matchTimeMs ?? controller.snapshot?.matchTimeMs ?? 0}
+  private var opponent: CombatWire.Player? {
+    controller.snapshot?.players.first { $0.id != controller.session.playerId }
+  }
+  private var reloadFraction: Double? {
+    guard let end = controller.localPlayer?.reloadEndsAtMs,
+      let duration = controller.snapshot?.rules.weapon.reloadMs else {return nil}
+    return RealtimeArenaPresentation.reloadProgress(until: end, duration: duration, now: time)
+  }
+  private var reloadCue: Bool? {
+    guard controller.stage == .running, let fraction = reloadFraction else {return nil}
+    return fraction >= 0.69
+  }
+
+  @ViewBuilder private var sidearm: some View {
+    #if os(iOS)
+    let moving = (reloadFraction ?? 1) < 1 || controller.now.timeIntervalSince(lastShot) < 0.22
+    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion || !moving)) { tick in
+      DuelSidearm(pose: DuelWeaponPose(shotAge: tick.date.timeIntervalSince(lastShot),
+        empty: controller.localPlayer?.ammo == 0, reload: reloadFraction, reduceMotion: reduceMotion))
+    }
+    .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    #endif
+  }
+
+  private var damageFlash: some View {
+    let opacity = min(1, damageUntil.timeIntervalSince(controller.now) / 0.36)
+    return GeometryReader { bounds in
+      let down = controller.localPlayer?.health == 0
+      RadialGradient(colors: [.red.opacity(down ? 0.48 : 0), .red.opacity(0.16), .red.opacity(0.97)],
+        center: .center, startRadius: 0, endRadius: 0.53 * max(bounds.size.width, bounds.size.height))
+        .opacity(reduceMotion ? 0.34 : opacity)
+    }
+    .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+  }
+
   private var telemetry: some View {
-    HStack(spacing: 10) {
-      Label("\(controller.localPlayer?.health ?? 100)", systemImage: "heart.fill")
-        .font(.title3.bold().monospacedDigit())
-        .foregroundStyle((controller.localPlayer?.health ?? 100) <= 34 ? VKZPalette.danger : VKZPalette.ready)
-        .padding(.horizontal, 12).frame(minHeight: 44)
-        .background(.black.opacity(0.72), in: Capsule())
-        .accessibilityLabel("Health").accessibilityValue("\(controller.localPlayer?.health ?? 100)")
-      Spacer(minLength: 0)
-      Text(roundTime).font(.title3.bold().monospacedDigit())
-        .padding(.horizontal, 12).frame(minHeight: 44)
-        .background(.black.opacity(0.72), in: Capsule())
-        .accessibilityLabel("Round time remaining")
-      Spacer(minLength: 0)
-      Button(action: openMenu) {
-        Image(systemName: "ellipsis").font(.headline).frame(width: 44, height: 44)
-          .background(.black.opacity(0.72), in: Circle())
+    ZStack {
+      if controller.stage == .running || controller.stage == .respawning {
+        HStack(spacing: 11) {
+          Text("\(controller.localPlayer?.kills ?? 0)").foregroundStyle(.mint)
+          Text(roundTime).accessibilityLabel("Round time remaining, \(roundTime)")
+          Text("\(opponent?.kills ?? 0)").foregroundStyle(.orange)
+        }
+        .font(.system(.subheadline, design: .rounded, weight: .bold)).monospacedDigit()
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(.black.opacity(0.48), in: Capsule())
       }
-      .buttonStyle(.plain).accessibilityLabel("Match menu")
-      .accessibilityHint("Players, status, help and leave match")
+      HStack {
+        if controller.stage == .running {
+          let active = (controller.localPlayer?.shield.activeUntilMs ?? 0) > time
+          Button(action: controller.toggleShield) {
+            Image(systemName: active ? "shield.fill" : "shield.lefthalf.filled")
+              .foregroundStyle(active ? VKZPalette.telemetry : .white)
+              .frame(width: 44, height: 44).background(.black.opacity(0.36), in: Circle())
+          }
+          .disabled(!controller.eligibility.shield)
+          .accessibilityLabel(active ? "Lower shield" : "Shield").accessibilityValue(shieldDetail(at: time))
+        }
+        Spacer()
+        Button(action: openMenu) {
+          Image(systemName: "ellipsis").font(.headline).frame(width: 44, height: 44)
+            .background(.black.opacity(0.36), in: Circle())
+        }
+        .accessibilityLabel("Match menu").accessibilityHint("Players, status, help and leave match")
+      }
+      .buttonStyle(.plain)
     }
     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
   }
 
-  @ViewBuilder private var targetCue: some View {
-    if controller.worldReady, let body = controller.associatedBody, let bounds = fx.projectedTargetBounds(body.skeleton) {
-      GeometryReader {geometry in
-        RoundedRectangle(cornerRadius: 12)
-          .stroke(VKZPalette.ready.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [12, 18]))
-          .overlay(alignment: .top) {
-            Text(controller.snapshot?.players.first {$0.playerId == body.association.playerID}?.displayName ?? "Target")
-              .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 4)
-              .background(.black.opacity(0.7), in: Capsule()).padding(.top, 4)
-          }
-          .frame(width: geometry.size.width * bounds.width, height: geometry.size.height * bounds.height)
-          .position(x: geometry.size.width * bounds.centerX, y: geometry.size.height * bounds.centerY)
-      }
-      .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
-    }
-  }
-
   private var reticle: some View {
-    VStack(spacing: 10) {
-      ZStack {
-        Circle().stroke(.white.opacity(0.85), lineWidth: 1).frame(width: 28, height: 28)
-        Circle().fill(.white).frame(width: 3, height: 3)
-        if controller.now < hitUntil {Image(systemName: "xmark").font(.system(size: 40, weight: .bold)).foregroundStyle(VKZPalette.pending)}
-      }
-      if controller.now < hitUntil {
-        Text("HIT CONFIRMED").font(.caption2.bold().monospaced()).foregroundStyle(VKZPalette.pending)
-          .padding(5).background(.black.opacity(0.65), in: Capsule())
+    ZStack {
+      Circle().fill(controller.associatedBody == nil ? Color.white : .mint).frame(width: 4, height: 4)
+      ForEach(0..<4) { index in
+        Capsule().fill(.white).frame(width: 1.5, height: 6)
+          .offset(y: controller.now < hitUntil ? -12 : -8)
+          .rotationEffect(.degrees(Double(index * 90 + (controller.now < hitUntil ? 45 : 0))))
       }
     }
-    .accessibilityHidden(true)
+    .shadow(color: .black, radius: 1)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .ignoresSafeArea().accessibilityHidden(true)
   }
 
   private var combatControls: some View {
     let eligibility = controller.eligibility
-    let player = controller.localPlayer
-    let time = controller.matchTimeMs ?? controller.snapshot?.matchTimeMs ?? 0
-    let protection = RealtimeArenaPresentation.protectionDetail(until: player?.protectedUntilMs, now: time)
-    return VStack(spacing: 8) {
-      if let protection {
-        Text(protection).font(.caption.bold()).foregroundStyle(VKZPalette.pending)
-          .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(.black.opacity(0.78), in: Capsule())
-      }
-      HStack(spacing: 10) {
-        abilityButton(title: (player?.shield.activeUntilMs ?? 0) > time ? "Lower shield" : "Shield", icon: "shield.lefthalf.filled",
-          detail: shieldDetail(at: time), enabled: eligibility.shield, action: controller.toggleShield)
-      }
-      HStack(alignment: .bottom, spacing: 12) {
-        HStack(spacing: 8) {
-          Text("\(controller.displayAmmo) / \(controller.snapshot?.rules.weapon.magazine ?? 0)")
-            .font(.title3.bold().monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
-            .accessibilityLabel("Ammunition")
-            .accessibilityValue("\(controller.displayAmmo) of \(controller.snapshot?.rules.weapon.magazine ?? 0)")
-          Button(action: controller.reload) {
-            VStack(spacing: 2) {
-              Image(systemName: "arrow.clockwise").font(.headline)
-              Text((player?.reloadEndsAtMs ?? 0) > time ? "Loading" : "Reload").font(.caption2.bold())
-            }
-            .frame(minWidth: 44, minHeight: 48)
+    let hp = controller.localPlayer?.health ?? 0
+    let capacity = controller.snapshot?.rules.weapon.magazine ?? 8
+    let ammo = controller.displayAmmo
+    let progress = reloadFraction
+    let protection = RealtimeArenaPresentation.protectionDetail(until: controller.localPlayer?.protectedUntilMs, now: time)
+    return HStack(alignment: .center, spacing: 8) {
+      meter(value: hp, maximum: 100, segments: 1, label: "Health", low: hp <= 34)
+      Button(action: controller.reload) {
+        ZStack {
+          Circle().fill(.black.opacity(0.23)).overlay(Circle().stroke(.white.opacity(0.82), lineWidth: 1.5))
+          Image(systemName: "arrow.clockwise").font(.title3.bold())
+          if let progress {
+            Circle().trim(from: 0, to: progress).stroke(.white, lineWidth: 4).rotationEffect(.degrees(-90))
           }
-          .buttonStyle(.plain).foregroundStyle(eligibility.reload ? .white : VKZPalette.textMuted)
-          .disabled(!eligibility.reload || menuPresented).accessibilityLabel("Reload weapon")
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 16))
-        Spacer(minLength: 0)
-        Button {} label: {
-          VStack(spacing: 3) {
-            Image(systemName: "scope").font(.title2)
-            Text(controller.triggerHeld ? "Firing" : "Hold to fire").font(.caption.bold())
-          }
-          .frame(minWidth: 104, minHeight: 64).padding(.horizontal, 12)
+        .frame(width: 64, height: 64).contentShape(Circle())
+      }
+      .buttonStyle(.plain).disabled(!eligibility.reload || menuPresented)
+      .accessibilityLabel(progress == nil ? "Reload weapon" : "Reloading")
+      .accessibilityValue(progress.map { "\(Int($0 * 100)) percent" } ?? "")
+      Spacer(minLength: 0)
+      if let status = protection ?? (ammo == 0 && progress == nil ? "RELOAD" : nil) {
+        Text(status).font(.caption.bold()).padding(7).background(.black.opacity(0.6), in: Capsule())
+      }
+      Spacer(minLength: 0)
+      Button {} label: {
+        ZStack {
+          Circle().stroke(.white.opacity(0.9), lineWidth: 1.5)
+          Image(systemName: "scope").font(.title2)
         }
-        .buttonStyle(RealtimeHoldFireStyle(enabled: eligibility.fire || controller.triggerHeld, onPressChanged: {held in
-          controller.setTriggerHeld(held && !menuPresented)
-        }))
-        .disabled(menuPresented || (!eligibility.fire && !controller.triggerHeld))
-        .accessibilityLabel("Fire weapon").accessibilityHint("Double tap to fire once. Hold with direct touch for rapid fire.")
-        .accessibilityAction {if !menuPresented {controller.fireOnce()}}
+        .frame(width: 78, height: 78).contentShape(Circle())
       }
-      if let reloadEnd = player?.reloadEndsAtMs, reloadEnd > time {
-        ProgressView(value: RealtimeArenaPresentation.reloadProgress(until: reloadEnd,
-          duration: controller.snapshot?.rules.weapon.reloadMs ?? 1, now: time))
-          .tint(VKZPalette.pending)
-          .accessibilityLabel("Reloading")
-          .accessibilityValue("\(RealtimeArenaPresentation.secondsRemaining(until: reloadEnd, at: time)) seconds remaining")
-      }
+      .buttonStyle(RealtimeHoldFireStyle(enabled: eligibility.fire || controller.triggerHeld, onPressChanged: {held in
+        controller.setTriggerHeld(held && !menuPresented)
+      }))
+      .disabled(menuPresented || (!eligibility.fire && !controller.triggerHeld))
+      .accessibilityLabel("Fire weapon").accessibilityHint("Double tap to fire once. Hold with direct touch for rapid fire.")
+      .accessibilityAction {if !menuPresented {controller.fireOnce()}}
+      meter(value: ammo, maximum: capacity, segments: capacity, label: "Ammunition", low: ammo <= 2)
     }
+    .padding(.bottom, 10)
     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
   }
 
-  private func abilityButton(title: String, icon: String, detail: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Label(title, systemImage: icon).font(.caption.bold())
-        .frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 10)
-        .foregroundStyle(enabled ? VKZPalette.telemetry : VKZPalette.textMuted)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 12))
+  private func meter(value: Int, maximum: Int, segments: Int, label: String, low: Bool) -> some View {
+    let count = min(32, max(1, segments))
+    let fraction = min(1, max(0, CGFloat(value) / CGFloat(max(1, maximum))))
+    return VStack(spacing: 6) {
+      Text("\(value)").font(.caption.bold().monospacedDigit())
+      ZStack(alignment: .bottom) {
+        Color.black.opacity(0.48)
+        (low ? Color.red : .white).frame(height: 88 * fraction)
+      }
+      .frame(width: 5, height: 88)
+      .mask {
+        VStack(spacing: 1) {
+          ForEach(0..<count, id: \.self) {_ in RoundedRectangle(cornerRadius: 1)}
+        }
+      }
     }
-    .buttonStyle(.plain).disabled(!enabled || menuPresented).accessibilityLabel(title).accessibilityValue(detail)
+    .frame(width: 32).shadow(color: .black.opacity(0.7), radius: 2)
+    .accessibilityElement(children: .ignore).accessibilityLabel(label).accessibilityValue("\(value) of \(maximum)")
   }
 
   private func openMenu() {controller.setTriggerHeld(false); menuPresented = true}
@@ -291,7 +325,7 @@ struct RealtimeArenaView: View {
           VStack(alignment: .leading, spacing: 6) {
             Text(RealtimeArenaPresentation.weaponName(controller.snapshot?.rules.weapon.id)).font(.headline)
             Text(controller.eligibility.reason).font(.subheadline).foregroundStyle(VKZPalette.pending)
-            Text("Hold to fire. Reload to refill your magazine.")
+            Text("Aim at your opponent. The dot turns green when the camera sees a player. Hold the right circle to fire. Tap the left circle to reload.")
               .font(.subheadline).foregroundStyle(VKZPalette.textMuted)
           }
           VStack(alignment: .leading, spacing: 6) {
@@ -338,10 +372,10 @@ struct RealtimeArenaView: View {
         .buttonStyle(VKZPrimaryButtonStyle()).disabled(true)
         .accessibilityLabel("Starting match")
       }
-      if controller.connectionIssue != nil || controller.stage == .reconnecting {
+      if controller.connectionIssue != nil || controller.stage == .reconnecting || (controller.stage == .paused && !controller.combat.clockReady) {
         Button("Retry connection", action: controller.retryConnection).buttonStyle(VKZSecondaryButtonStyle())
       }
-      if controller.stage == .unavailable && controller.canOpenCameraSettings && !controller.incompatibleRules {
+      if controller.stage == .unavailable && controller.canRetryCamera {
         Button(RealtimeArenaPresentation.Sighting.retryTrackingTitle, action: controller.retryCamera)
           .buttonStyle(VKZSecondaryButtonStyle())
       }
@@ -356,16 +390,28 @@ struct RealtimeArenaView: View {
   }
 
   private var finishedPanel: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text("Match complete").font(.title.bold())
-      ForEach(Array((controller.snapshot?.players ?? []).sorted {lhs, rhs in lhs.kills == rhs.kills ? lhs.deaths < rhs.deaths : lhs.kills > rhs.kills}.enumerated()), id: \.element.id) {index, player in
-        HStack {Text("\(index + 1)").font(.title3.bold()).foregroundStyle(VKZPalette.pending); Text(player.displayName).font(.headline); Spacer(); Text("\(player.kills) / \(player.deaths)").font(.headline.monospacedDigit())}
-          .accessibilityElement(children: .combine)
+    let me = controller.localPlayer
+    let them = opponent
+    return VStack(spacing: 12) {
+      Text(RealtimeArenaPresentation.result(local: me?.kills, opponent: them?.kills))
+        .font(.system(size: 42, weight: .black, design: .rounded)).tracking(4)
+      HStack(spacing: 18) {
+        score(me, color: .mint)
+        Text("VS").font(.caption.bold()).foregroundStyle(.secondary)
+        score(them, color: .orange)
       }
-      Text("Kills / deaths").font(.caption).foregroundStyle(VKZPalette.textMuted)
       Button("Return home", action: leave).buttonStyle(VKZPrimaryButtonStyle())
     }
-    .padding(18).background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 24))
+    .frame(maxWidth: 390)
+    .frame(maxWidth: .infinity)
+  }
+
+  private func score(_ player: CombatWire.Player?, color: Color) -> some View {
+    VStack(spacing: 4) {
+      Text(player.map {String($0.kills)} ?? "–").font(.system(size: 36, weight: .heavy)).foregroundStyle(color)
+      Text(player?.displayName ?? "Player").font(.subheadline.bold()).lineLimit(1)
+    }
+    .frame(maxWidth: .infinity).accessibilityElement(children: .combine)
   }
 
   private var guidance: String {
@@ -397,7 +443,7 @@ struct RealtimeArenaView: View {
     fx.updateSkeleton(RealtimeAssociationPolicy.hitSkeleton(targetPlayerID: confirmedTargetID,
       association: controller.associatedBody?.association, skeleton: controller.associatedBody?.skeleton, now: Date()), zone: confirmedZone)
   }
-  private func clearPresentation() {hitUntil = .distantPast; damageUntil = .distantPast; confirmedTargetID = nil; fx.clearTransientEffects()}
+  private func clearPresentation() {lastShot = .distantPast; hitUntil = .distantPast; damageUntil = .distantPast; confirmedTargetID = nil; fx.clearTransientEffects()}
   private func leave() {controller.setTriggerHeld(false); clearPresentation(); onLeave()}
 }
 
@@ -406,8 +452,9 @@ private struct RealtimeHoldFireStyle: ButtonStyle {
   let onPressChanged: (Bool) -> Void
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .foregroundStyle(enabled ? VKZPalette.background : VKZPalette.textMuted)
-      .background(enabled ? (configuration.isPressed ? .white : VKZPalette.pending) : VKZPalette.surfaceRaised, in: RoundedRectangle(cornerRadius: 20))
+      .foregroundStyle(.white)
+      .background(.black.opacity(configuration.isPressed ? 0.6 : 0.24), in: Circle())
+      .opacity(enabled ? 1 : 0.55)
       .onChange(of: configuration.isPressed) {_, pressed in onPressChanged(pressed)}
   }
 }

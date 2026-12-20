@@ -6,6 +6,98 @@ final class RealtimeArenaTests: XCTestCase {
   private let date = Date(timeIntervalSince1970: 2000)
 
   @MainActor
+  func testLeavingDuringCameraRetryCannotRestartTheCamera() async throws {
+    let camera = ArenaLifecycleCamera(denyCamera: true)
+    let controller = makeController(camera)
+    await controller.start()
+    XCTAssertTrue(controller.canOpenCameraSettings)
+    controller.retryCamera()
+    try await waitFor {await camera.stops == 1}
+    let leaving = Task {await controller.stop()}
+    try await Task.sleep(for: .milliseconds(10))
+    await camera.releaseStop()
+    await leaving.value
+    try await Task.sleep(for: .milliseconds(10))
+    let starts = await camera.starts
+    XCTAssertEqual(starts, 1)
+  }
+
+  @MainActor
+  func testFireAndReloadUseTheLatestCameraPose() async throws {
+    let socket = ArenaSightingSocket()
+    socket.initialSnapshot.players[0].ammo = 7
+    let camera = ArenaSightingCamera()
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: camera, makeTransport: {socket}, localNow: {1000})
+    await controller.start()
+    defer {Task { await controller.stop() }}
+    try await waitFor {controller.eligibility.fire}
+    await camera.move(to: 0.03)
+    try await waitFor {controller.targetingSnapshot.cameraRay?.origin.x == 0.03}
+    controller.fireOnce()
+    try await waitFor {controller.localShotSequence == 1}
+    await camera.move(to: 0.06)
+    try await waitFor {controller.targetingSnapshot.cameraRay?.origin.x == 0.06 && controller.eligibility.reload}
+    controller.reload()
+    try await waitFor {socket.sentMessages.contains {
+      if case .command(let item) = $0, case .reload = item.command {return true}
+      return false
+    }}
+    var lastPose: CombatWire.Pose?
+    var sawFire = false
+    for message in socket.sentMessages {
+      guard case .command(let item) = message else {continue}
+      switch item.command {
+      case .pose(let pose, _): lastPose = pose
+      case .fire(_, let sequence, let origin, _, _):
+        XCTAssertEqual(lastPose?.sequence, sequence)
+        XCTAssertEqual(lastPose?.position, origin)
+        XCTAssertEqual(origin.first, 0.03)
+        sawFire = true
+      case .reload: XCTAssertEqual(lastPose?.position.first, 0.06)
+      default: break
+      }
+    }
+    XCTAssertTrue(sawFire)
+  }
+
+  @MainActor
+  func testCombatRemainsDisconnectedUntilTheFirstCameraFrame() async throws {
+    let socket = ArenaModeSocket()
+    let camera = ArenaLifecycleCamera()
+    await camera.disableStopGate()
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: camera, makeTransport: {socket})
+    await controller.start()
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(socket.connectCount, 0)
+    XCTAssertFalse(controller.eligibility.begin)
+    await controller.stop()
+  }
+
+  @MainActor
+  func testCameraFailureReleasesPresenceAndOffersRetry() async throws {
+    let socket = ArenaModeSocket()
+    socket.initialSnapshot.rules.geometry = "sighting"
+    let camera = ArenaSightingCamera()
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: camera, makeTransport: {socket})
+    await controller.start()
+    try await waitFor {socket.connectCount == 1}
+    await camera.fail()
+    try await waitFor {controller.canRetryCamera && socket.closeCount > 0}
+    XCTAssertFalse(controller.canOpenCameraSettings)
+    XCTAssertFalse(controller.eligibility.fire)
+    controller.setSceneActive(false)
+    controller.setSceneActive(true)
+    XCTAssertEqual(socket.connectCount, 1)
+    await controller.stop()
+  }
+
+  @MainActor
   func testConcurrentStopsBothAwaitActualCameraTeardown() async throws {
     let camera = ArenaLifecycleCamera()
     let controller = makeController(camera)
@@ -172,6 +264,23 @@ final class RealtimeArenaTests: XCTestCase {
     let fulfilled = await condition(); XCTAssertTrue(fulfilled)
   }
 
+  func testSeatedOpponentHasOnlyAnObservedShoulderSegment() throws {
+    let left = TargetingSkeletonJoint(name: "left_arm_joint", position: .init(x: -0.18, y: 1, z: -2))
+    let right = TargetingSkeletonJoint(name: "right_arm_joint", position: .init(x: 0.18, y: 1, z: -2))
+    let body = TargetingSkeleton(joints: [left, right], bones: [], capturedAt: date)
+    let colliders = RealtimeAssociationPolicy.colliders(body)
+    XCTAssertEqual(colliders.count, 1)
+    let torso = try XCTUnwrap(colliders.first)
+    XCTAssertEqual(torso.a, [-0.18, 1, -2])
+    XCTAssertEqual(torso.b, [0.18, 1, -2])
+    XCTAssertEqual(torso.zone, .torso)
+    let partial = TargetingSkeleton(joints: [left], bones: [], capturedAt: date)
+    XCTAssertTrue(RealtimeAssociationPolicy.colliders(partial).isEmpty)
+    let root = TargetingSkeletonJoint(name: "root", position: .init(x: 0, y: 0.3, z: -2))
+    let noNeck = TargetingSkeleton(joints: [left, right, root], bones: [], capturedAt: date)
+    XCTAssertEqual(RealtimeAssociationPolicy.colliders(noNeck), colliders)
+  }
+
   func testCollidersUseOnlyObservedJointsWithStableIdentity() {
     let body = skeleton(includeHand: false)
     let colliders = RealtimeAssociationPolicy.colliders(body)
@@ -322,16 +431,21 @@ private actor ArenaLifecycleCamera: TargetingSession {
   nonisolated let availability = TargetingAvailability.available
   nonisolated let currentSnapshot = TargetingSnapshot.unavailable()
   private let gateStart: Bool
+  private let denyCamera: Bool
   private var gateStop = true
   private var startContinuation: CheckedContinuation<Void, Never>?
   private var stopContinuation: CheckedContinuation<Void, Never>?
   private(set) var starts = 0
   private(set) var stops = 0
   private(set) var running = false
-  init(gateStart: Bool = false) {self.gateStart = gateStart}
+  init(gateStart: Bool = false, denyCamera: Bool = false) {
+    self.gateStart = gateStart
+    self.denyCamera = denyCamera
+  }
   nonisolated func snapshots() -> AsyncStream<TargetingSnapshot> {AsyncStream {$0.finish()}}
   func start() async throws {
     starts += 1
+    if denyCamera {throw TargetingSessionError.cameraPermissionDenied}
     if gateStart {await withCheckedContinuation {startContinuation = $0}}
     running = true
   }
@@ -350,14 +464,22 @@ private actor ArenaSightingCamera: TargetingSession {
   nonisolated let currentSnapshot = TargetingSnapshot.unavailable()
   private nonisolated let streamPair = AsyncStream<TargetingSnapshot>.makeStream()
   private var cameraTask: Task<Void, Never>?
+  private var x = 0.0
+  func move(to x: Double) { self.x = x }
 
   nonisolated func snapshots() -> AsyncStream<TargetingSnapshot> {streamPair.stream}
+  func fail() {
+    cameraTask?.cancel()
+    var machine = TargetingStateMachine()
+    machine.sessionBecameUnavailable(at: Date(), cameraFailed: true)
+    streamPair.continuation.yield(machine.snapshot)
+  }
   func start() async throws {
     let continuation = streamPair.continuation
     cameraTask = Task {
       while !Task.isCancelled {
         let now = Date()
-        let ray = TargetingCameraRay(origin: .init(x: 0, y: 0, z: 0),
+        let ray = TargetingCameraRay(origin: .init(x: x, y: 0, z: 0),
           direction: .init(x: 0, y: 0, z: -1), capturedAt: now)
         continuation.yield(TargetingSnapshot(state: .searching, bodyDetected: false,
           torsoDetected: false, confidence: 0, observedAt: now, poseObservedAt: nil,

@@ -13,6 +13,7 @@
     private let audioState = LaserAudioState()
     private var audioSource: AVAudioSourceNode?
     private let shotFeedback = UIImpactFeedbackGenerator(style: .light)
+    private let sidearmFeedback = UIImpactFeedbackGenerator(style: .heavy)
     private let damageFeedback = UIImpactFeedbackGenerator(style: .rigid)
     private let hitFeedback = UINotificationFeedbackGenerator()
     private let skeletonReveal = HitSkeletonReveal()
@@ -105,6 +106,18 @@
       shotFeedback.impactOccurred(intensity: 0.7)
       shotFeedback.prepare()
       playPew()
+    }
+
+    func fireSidearm() {
+      sidearmFeedback.impactOccurred(intensity: 0.95)
+      sidearmFeedback.prepare()
+      play(.shot)
+    }
+
+    func reloadSidearm(seated: Bool) {
+      shotFeedback.impactOccurred(intensity: seated ? 0.85 : 0.45)
+      shotFeedback.prepare()
+      play(seated ? .seat : .release)
     }
 
     func updateRealtime(snapshot: CombatWire.Snapshot, matchTimeMs: Double) {
@@ -283,7 +296,11 @@
     }
 
     private func playPew() {
-      audioState.trigger()
+      play(.laser)
+    }
+
+    private func play(_ sound: LaserAudioState.Sound) {
+      audioState.trigger(sound)
       if !audioEngine.isRunning {
         try? audioEngine.start()
       }
@@ -329,14 +346,18 @@
   }
 
   private final class LaserAudioState: @unchecked Sendable {
+    enum Sound {case laser, shot, release, seat}
+    private var sound = Sound.laser
+    private var noiseState: UInt32 = 71
     private let lock = NSLock()
     private let sampleRate = 44_100.0
     private let duration = 0.15
     private var sampleIndex = Int.max
     private var phase = 0.0
 
-    func trigger() {
+    func trigger(_ sound: Sound) {
       lock.lock()
+      self.sound = sound
       sampleIndex = 0
       phase = 0
       lock.unlock()
@@ -369,9 +390,23 @@
             continue
           }
           let progress = Double(sampleIndex) / (sampleRate * duration)
-          let frequency = 900 - 600 * progress
-          let envelope = Float((1 - progress) * 0.22)
-          data[frame] = sin(Float(phase)) * envelope
+          let frequency: Double
+          if sound == .laser {
+            frequency = 900 - 600 * progress
+            data[frame] = sin(Float(phase)) * Float((1 - progress) * 0.22)
+          } else {
+            // A short noise transient and a pitched tail. No assets, locks
+            // or allocations per sample on the audio render thread.
+            noiseState = noiseState &* 1664525 &+ 1013904223
+            let noise = Double(Int32(bitPattern: noiseState)) / 2147483648
+            let shot = sound == .shot
+            frequency = shot ? 76 + 209 * exp(-progress * 15) : (sound == .seat ? 550 : 1020)
+            let impact = exp(-progress * (shot ? 7 : 34))
+            let latch = progress < 0.29 ? 0 : exp(-(progress - 0.29) * 29)
+            let crackle = noise * (impact * (shot ? 0.64 : 0.27) + latch * 0.18)
+            let tone = sin(phase) * (shot ? 0.33 * exp(-progress * 5) : 0.16 * impact)
+            data[frame] = Float((crackle + tone) * (1 - progress))
+          }
           phase += 2 * .pi * frequency / sampleRate
           sampleIndex += 1
         }
@@ -387,6 +422,8 @@
     func fireLaser(hit: Bool = false, ray: TargetingCameraRay? = nil) {}
     func confirmHit(skeleton: TargetingSkeleton?, zone: TargetingHitZone?) {}
     func predictMuzzle() {}
+    func fireSidearm() {}
+    func reloadSidearm(seated: Bool) {}
     func updateRealtime(snapshot: CombatWire.Snapshot, matchTimeMs: Double) {}
     func clearRealtime() {}
     func projectedTargetBounds(_ skeleton: TargetingSkeleton) -> NormalizedTargetingRect? {nil}

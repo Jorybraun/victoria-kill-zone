@@ -13,20 +13,18 @@ struct RootView: View {
         VKZPalette.background
           .ignoresSafeArea()
 
-        switch store.route {
-        case .home:
-          HomeView(store: store)
-        case .join:
-          JoinDuelView(store: store)
-        case .waiting(let room):
-          WaitingRoomView(room: room, store: store)
-        case .active(let duel):
-          if let arena = store.realtimeArena {
-            RealtimeArenaView(controller: arena, onLeave: store.leave)
-              .id(arena.session.matchId)
-          } else {
-            ActiveDuelView(duel: duel, combat: store.duel, store: store)
+        if store.waitingForFirstSnapshot {
+          VStack(spacing: 16) {
+            ProgressView().tint(.white)
+            Text("Connecting to duel").font(.title2.bold())
+            Button("Retry connection", action: store.retryLobbyConnection)
+              .buttonStyle(VKZPrimaryButtonStyle())
+            Button("Return home", action: store.leave)
+              .buttonStyle(VKZSecondaryButtonStyle())
           }
+          .padding(20).frame(maxWidth: 420)
+        } else {
+          content
         }
       }
       .foregroundStyle(VKZPalette.text)
@@ -48,6 +46,24 @@ struct RootView: View {
       }
     }
     .onOpenURL { store.openInviteLink($0) }
+  }
+
+  @ViewBuilder private var content: some View {
+    switch store.route {
+    case .home:
+      HomeView(store: store)
+    case .join:
+      JoinDuelView(store: store)
+    case .waiting(let room):
+      WaitingRoomView(room: room, store: store)
+    case .active(let duel):
+      if let arena = store.realtimeArena {
+        RealtimeArenaView(controller: arena, onLeave: store.leave)
+          .id(arena.session.matchId)
+      } else {
+        ActiveDuelView(duel: duel, combat: store.duel, store: store)
+      }
+    }
   }
 
   /// Combat feedback is shown inline by `ActiveDuelView`; a modal would

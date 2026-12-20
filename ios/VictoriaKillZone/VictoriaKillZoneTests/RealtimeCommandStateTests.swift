@@ -5,6 +5,16 @@ import XCTest
 final class RealtimeCommandStateTests: XCTestCase {
   private let now = Date(timeIntervalSince1970: 5000)
 
+  func testAcceptedShotClearsNoSightingAndCannotBeOverwrittenByOldResult() {
+    var state = RealtimeCommandState()
+    for id in ["a", "b", "c"] { state.queued(.fire, id: id) }
+    state.resolve(id: "a", accepted: false, reason: "noSighting", at: now)
+    XCTAssertEqual(state.notice, "No target in view.")
+    state.resolve(id: "c", accepted: true, reason: nil, at: now)
+    state.resolve(id: "b", accepted: false, reason: "noSighting", at: now)
+    XCTAssertNil(state.notice)
+  }
+
   func testUnconfirmedShotsReserveMagazineUntilAuthorityResult() {
     var commands = RealtimeCommandState()
     for index in 0..<8 {commands.queued(.fire, id: "shot-\(index)")}

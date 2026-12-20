@@ -11,6 +11,13 @@ struct JoinDuelView: View {
   #endif
 
   var body: some View {
+    ScrollView {
+      joinForm
+    }
+    .scrollDismissesKeyboard(.interactively)
+  }
+
+  private var joinForm: some View {
     VStack(alignment: .leading, spacing: 24) {
       Button {
         store.cancelJoin()
@@ -29,6 +36,8 @@ struct JoinDuelView: View {
 
       TextField("ABC123", text: $store.joinCode)
         .vkzJoinCodeInputTraits()
+        .submitLabel(.join)
+        .onSubmit { if !store.isBusy { store.joinDuel() } }
         .font(.system(size: 34, weight: .bold, design: .monospaced))
         .multilineTextAlignment(.center)
         .padding(18)

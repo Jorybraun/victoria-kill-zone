@@ -16,6 +16,34 @@ final class RealtimeCombatTests: XCTestCase {
     clock.reset(); XCTAssertNil(clock.matchTime(at:5000))
   }
 
+  func testSightingAcceptsSteadySixtyMillisecondRoundTripsOnlyAfterFiveSamples() {
+    var clock = CombatClock()
+    for i in 0..<5 {
+      let sent = 1000 + Double(i) * 100
+      clock.observe(localSentMs: sent, serverReceivedMs: sent - 970,
+        serverSentMs: sent - 970, localReceivedMs: sent + 60)
+      XCTAssertFalse(clock.isReady(at: sent + 60))
+      XCTAssertEqual(clock.isReady(at: sent + 60, sighting: true), i == 4)
+    }
+    XCTAssertEqual(clock.uncertaintyMs, 30)
+    XCTAssertFalse(clock.isReady(at: 4461, sighting: true))
+    clock.observe(localSentMs: 1500, serverReceivedMs: 554, serverSentMs: 554, localReceivedMs: 1560)
+    XCTAssertFalse(clock.isReady(at: 1560, sighting: true), "A new offset jump blocks input immediately")
+  }
+
+  func testSightingRejectsExcessLatencyJitterAndSparseSamples() {
+    for (rtt, spacing, offsets) in [(90.0, 100.0, [0,0,0,0,0]),
+      (60, 100, [0,18,-17,16,0]), (60, 2000, [0,0,0,0,0])] {
+      var clock = CombatClock()
+      for (index, delta) in offsets.enumerated() {
+        let sent = 1000 + Double(index) * spacing
+        let server = sent + rtt / 2 + Double(delta)
+        clock.observe(localSentMs: sent, serverReceivedMs: server, serverSentMs: server, localReceivedMs: sent + rtt)
+      }
+      XCTAssertFalse(clock.isReady(at: 1000 + 4 * spacing + rtt, sighting: true))
+    }
+  }
+
   func testClockRejectsImpossibleTimingAndDetectsClockDiscontinuity() {
     var clock=CombatClock()
     XCTAssertFalse(clock.observe(localSentMs:100,serverReceivedMs:100,serverSentMs:99,localReceivedMs:110))
