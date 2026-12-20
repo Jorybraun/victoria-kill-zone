@@ -10,6 +10,11 @@ export class TickCadence {
   inputTick(currentTick: number, receivedAtMs: number): number {
     return currentTick + Math.max(1, Math.ceil((receivedAtMs - this.anchor) / LIMITS.tickMs));
   }
+  // Keep the actual offset within the assigned interval, including catch-up
+  // ticks. A queued arrival cannot predate the last committed boundary.
+  inputMatchTime(matchTimeMs: number, receivedAtMs: number): number {
+    return matchTimeMs + Math.max(0, receivedAtMs - this.anchor);
+  }
   interpolate(matchTimeMs: number, now: number): number {
     return matchTimeMs + Math.min(LIMITS.tickMs, Math.max(0, now - this.anchor));
   }

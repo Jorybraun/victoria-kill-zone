@@ -8,6 +8,71 @@ const results = (events: CombatEvent[]) => events.filter(e => e.kind === "comman
 const reason = (events: CombatEvent[]) => results(events).at(-1)?.reason;
 
 describe("authoritative fixed-step simulation", () => {
+  function delayedInput() {
+    const f = new Fixture().ready();
+    f.simulation.advance([]);
+    f.simulation.advance([]);
+    const pose = f.poseCommands()[0]!;
+    if (pose.command.kind !== "pose") throw new Error("Missing fixture pose");
+    pose.command.pose.capturedAtMs = f.now - 90;
+    pose.sentAtMs = f.now - 89;
+    return { f, pose };
+  }
+  it("uses server arrival for camera age even when the next tick would make a shot stale", () => {
+    const {f, pose} = delayedInput();
+    const fire = f.fire("a", "at-boundary", f.now - 80);
+    const events = f.simulation.advance([
+      {...pose, receivedAtMatchMs: f.now + 4},
+      {...fire, receivedAtMatchMs: f.now + 10},
+    ]);
+    expect(results(events).map(e => e.reason)).toEqual([null, null]);
+    expect(f.player("a").ammo).toBe(7);
+    const nextPose = f.poseCommands()[0]!;
+    if (nextPose.command.kind !== "pose") throw new Error("Missing fixture pose");
+    nextPose.command.pose.capturedAtMs = f.now - 80;
+    nextPose.sentAtMs = f.now - 80;
+    const reload = f.envelope("a", {kind: "reload"}, f.now - 75);
+    const reloaded = f.simulation.advance([
+      {...nextPose, receivedAtMatchMs: f.now + 2},
+      {...reload, receivedAtMatchMs: f.now + 5},
+    ]);
+    expect(results(reloaded).map(e => e.reason)).toEqual([null, null]);
+    expect(f.player("a").reloadEndsAtMs).toBe(f.now + DEFAULT_RULES.weapon.reloadMs);
+  });
+  it("rejects a camera older than 100 ms at arrival and ignores invalid receipt times", () => {
+    for (const offset of [11, -1, 51, NaN]) {
+      const {f, pose} = delayedInput();
+      const events = f.simulation.advance([{...pose, receivedAtMatchMs: f.now + offset}]);
+      expect(reason(events)).toBe("poseStale");
+    }
+    const {f, pose} = delayedInput();
+    const fire = f.fire("a", "expired", f.now - 80);
+    const events = f.simulation.advance([
+      {...pose, receivedAtMatchMs: f.now + 4},
+      {...fire, receivedAtMatchMs: f.now + 11},
+    ]);
+    expect(results(events).map(e => e.reason)).toEqual([null, "trackingLost"]);
+    expect(f.player("a").ammo).toBe(8);
+  });
+
+  it("checks the specific firing pose and honors newer tracking loss in the same tick", () => {
+    for (const tracking of ["normal", "lost"] as const) {
+      const {f, pose} = delayedInput();
+      const fire = f.fire("a", "later-pose", f.now - 80);
+      const later = f.poseCommands()[0]!;
+      if (later.command.kind !== "pose") throw new Error("Missing fixture pose");
+      later.command.pose.sequence++;
+      later.command.pose.tracking = tracking;
+      const events = f.simulation.advance([
+        {...pose, receivedAtMatchMs: f.now + 4},
+        {...fire, receivedAtMatchMs: f.now + 11},
+        {...later, receivedAtMatchMs: f.now + 50},
+      ]);
+      expect(reason(events)).toBe(tracking === "lost" ? "trackingLost" : "poseStale");
+      expect(f.player("a").ammo).toBe(8);
+    }
+  });
+
   it("host start reaches running with no frameReady command ever sent", () => {
     const f = new Fixture(rules());
     f.tick();

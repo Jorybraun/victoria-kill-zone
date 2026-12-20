@@ -8,6 +8,9 @@ import {clone, parseCheckpoint, validateConfiguration, validObservation, validPh
 export type {SimulationCheckpoint, SimulationConfiguration} from "./state.js";
 export {parseCheckpoint} from "./state.js";
 
+// Server-only metadata. Untimed simulations and replays use the tick boundary.
+type AuthorityCommand = AuthenticatedCommand & {readonly receivedAtMatchMs?: number};
+
 const changed = (player: CombatPlayerState): CombatEvent => ({kind: "playerChanged", player: clone(player)});
 const ordered = (a: AuthenticatedCommand, b: AuthenticatedCommand): number => a.sentAtMs - b.sentAtMs || a.playerId.localeCompare(b.playerId)
   || a.clientSequence - b.clientSequence || a.commandId.localeCompare(b.commandId);
@@ -72,11 +75,11 @@ export class CombatSimulation {
     return events;
   }
 
-  advance(commands: readonly AuthenticatedCommand[]): CombatEvent[] {
+  advance(commands: readonly AuthorityCommand[]): CombatEvent[] {
     if (commands.length > LIMITS.commandsPerTick) throw new Error("Command tick limit exceeded");
     const batch = clone([...commands]).sort(ordered), events: CombatEvent[] = [];
     this.state.snapshot.tick++; this.state.snapshot.matchTimeMs = this.state.snapshot.tick * LIMITS.tickMs;
-    const controls: AuthenticatedCommand[] = [];
+    const controls: AuthorityCommand[] = [];
     // Current samples are available before sweeping the just-finished interval.
     for (const envelope of batch) {
       const invalid = this.envelopeRefusal(envelope);
@@ -138,14 +141,20 @@ export class CombatSimulation {
     if (reason && e.command.kind === "fire") events.push({kind: "fireRefused", commandId: e.commandId, shotId: e.command.shotId, playerId: e.playerId, reason});
     events.push({kind: "commandResult", commandId: e.commandId, clientSequence: e.clientSequence, playerId: e.playerId, accepted: reason === null, reason});
   }
-  private acceptPose(e: AuthenticatedCommand, events: CombatEvent[]): RefusalReason | null {
+  // The fixed step can add up to 50 ms after a valid input arrived. Charge
+  // camera age through arrival, keeping all gameplay timers on the tick.
+  private receipt(e: AuthorityCommand): number {
+    const time = e.receivedAtMatchMs;
+    return time !== undefined && time >= this.now - LIMITS.tickMs && time <= this.now ? time : this.now;
+  }
+  private acceptPose(e: AuthorityCommand, events: CombatEvent[]): RefusalReason | null {
     if (e.command.kind !== "pose") return "invalidInput";
     const {pose} = e.command;
     // Sighting carries its observation on the fire command; pose observations
     // are ignored entirely (no body history, anchor or cover bookkeeping).
     if (!validPhone(pose)) return "invalidInput";
     if (pose.capturedAtMs > this.now) return "futureInput";
-    if (this.now - pose.capturedAtMs > LIMITS.poseAgeMs) return "poseStale";
+    if (this.receipt(e) - pose.capturedAtMs > LIMITS.poseAgeMs) return "poseStale";
     const quaternionLength = Math.sqrt(pose.orientation.reduce((n, v) => n + v * v, 0));
     pose.orientation = [pose.orientation[0] / quaternionLength, pose.orientation[1] / quaternionLength, pose.orientation[2] / quaternionLength, pose.orientation[3] / quaternionLength];
     const history = this.state.phones.find(h => h.playerId === e.playerId);
@@ -168,22 +177,25 @@ export class CombatSimulation {
     p.frameReady = ready; events.push(changed(p));
     return command.ready && !ready ? "notReady" : null;
   }
-  private actionRefusal(player: CombatPlayerState): RefusalReason | null {
+  private actionRefusal(player: CombatPlayerState, receivedAt: number): RefusalReason | null {
     if (this.state.snapshot.phase !== "running") return "notRunning";
     if (!player.connected) return "notReady";
     if (player.health <= 0) return "notAlive";
     if (player.protectedUntilMs !== null && player.protectedUntilMs > this.now) return "protected";
-    if (!phoneAt(this.state, player.playerId, this.now)) return "trackingLost";
+    // Poses are applied before controls. Never rewind past a newer lost-tracking
+    // sample from this same batch to recover an earlier normal pose.
+    const latest = this.state.phones.find(h => h.playerId === player.playerId)?.samples.at(-1);
+    if (!latest || !phoneAt(this.state, player.playerId, Math.max(receivedAt, latest.capturedAtMs))) return "trackingLost";
     return null;
   }
-  private firingPose(playerId: string, sequence: number): PhonePose | RefusalReason {
+  private firingPose(playerId: string, sequence: number, receivedAt: number): PhonePose | RefusalReason {
     const pose = this.state.phones.find(h => h.playerId === playerId)?.samples.find(p => p.sequence === sequence);
     if (!pose) return "poseMismatch";
-    if (this.now - pose.capturedAtMs > LIMITS.poseAgeMs) return "poseStale";
+    if (receivedAt - pose.capturedAtMs > LIMITS.poseAgeMs) return "poseStale";
     if (pose.tracking !== "normal") return "trackingLost";
     return pose;
   }
-  private control(e: AuthenticatedCommand, events: CombatEvent[]): RefusalReason | null {
+  private control(e: AuthorityCommand, events: CombatEvent[]): RefusalReason | null {
     const p = this.player(e.playerId)!, command = e.command, rules = this.state.snapshot.rules;
     if (command.kind === "leave") { events.push(...this.setConnected(e.playerId, false)); return null; }
     if (command.kind === "start") {
@@ -196,7 +208,8 @@ export class CombatSimulation {
     if (command.kind === "shield" && !command.active) {
       p.shield.activeUntilMs = null; events.push(changed(p)); return null;
     }
-    const refusal = this.actionRefusal(p);
+    const receivedAt = this.receipt(e);
+    const refusal = this.actionRefusal(p, receivedAt);
     if (refusal) return refusal;
     if (command.kind === "reload") {
       if (p.reloadEndsAtMs !== null) return "reloading";
@@ -206,7 +219,7 @@ export class CombatSimulation {
     }
     if (command.kind !== "fire" && command.kind !== "shield" && command.kind !== "slowField") return "invalidInput";
     if (command.kind === "slowField") return "invalidInput";
-    const pose = this.firingPose(p.playerId, command.poseSequence);
+    const pose = this.firingPose(p.playerId, command.poseSequence, receivedAt);
     if (typeof pose === "string") return pose;
     if (command.kind === "shield") {
       if (p.reloadEndsAtMs !== null) return "reloading";

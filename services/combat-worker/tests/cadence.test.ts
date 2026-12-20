@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { TickCadence } from "../src/cadence.js";
 
 describe("authoritative tick cadence", () => {
+  it("keeps the arrival offset when dispatching a command on a later catch-up tick", () => {
+    const cadence = new TickCadence(1000);
+    expect(cadence.inputTick(20, 1120)).toBe(23);
+    expect(cadence.inputMatchTime(1000, 1120)).toBe(1120);
+    cadence.committedTick();
+    expect(cadence.inputMatchTime(1050, 1120)).toBe(1120);
+    expect(cadence.inputMatchTime(1050, 1020)).toBe(1050);
+  });
+
   it("assigns handler arrivals to wall intervals without using client timestamps", () => {
     const cadence = new TickCadence(1000);
     expect([990, 1000, 1001, 1050, 1051, 1100, 1101, 1249].map(at => cadence.inputTick(20, at)))
