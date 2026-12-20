@@ -29,7 +29,7 @@ final class RealtimeArenaPresentationTests: XCTestCase {
   func testResultsUseLocalPerspectiveAndWaitForBothScores() {
     XCTAssertEqual(RealtimeArenaPresentation.result(local: 1, opponent: 2), "DEFEAT")
     XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: 1), "VICTORY")
-    XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: 2), "DRAW")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: 2), "MATCH OVER")
     XCTAssertEqual(RealtimeArenaPresentation.result(local: 2, opponent: nil), "MATCH OVER")
   }
 

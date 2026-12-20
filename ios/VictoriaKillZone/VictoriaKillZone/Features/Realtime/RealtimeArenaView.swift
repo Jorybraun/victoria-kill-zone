@@ -32,7 +32,7 @@ struct RealtimeArenaView: View {
       if controller.stage == .finished {
         Color(red: 0.025, green: 0.054, blue: 0.11).opacity(0.93).ignoresSafeArea()
       }
-      if controller.now < damageUntil {
+      if controller.stage != .finished && controller.now < damageUntil {
         damageFlash
       }
       hud.disabled(menuPresented)
@@ -55,6 +55,12 @@ struct RealtimeArenaView: View {
         onDismiss: {reportPresented = false})
     }
     .onChange(of: menuPresented) {_, _ in controller.setTriggerHeld(false)}
+    .onChange(of: controller.stage) {_, stage in
+      if stage == .finished {
+        menuPresented = false
+        clearPresentation()
+      }
+    }
     .task {controller.setSceneActive(scenePhase != .background); await controller.start()}
     .onChange(of: scenePhase) {_, phase in
       controller.setSceneActive(phase != .background)
@@ -112,7 +118,7 @@ struct RealtimeArenaView: View {
 
   private var hud: some View {
     VStack(spacing: 8) {
-      telemetry
+      if controller.stage != .finished {telemetry}
       Spacer(minLength: 12)
       if controller.stage == .running {
         actionFeedback
@@ -120,7 +126,7 @@ struct RealtimeArenaView: View {
       } else {
         ScrollView {
           VStack(spacing: 8) {
-            actionFeedback
+            if controller.stage != .finished {actionFeedback}
             if controller.stage == .finished {finishedPanel}
             else {preparationPanel}
           }
@@ -390,15 +396,18 @@ struct RealtimeArenaView: View {
   }
 
   private var finishedPanel: some View {
-    let me = controller.localPlayer
-    let them = opponent
+    let final = controller.finalMatch
+    let me = final?.players.first { $0.id == controller.session.playerId }
+    let them = final?.players.first { $0.id != controller.session.playerId }
+    let mine = me?.kills ?? controller.localPlayer?.kills
+    let theirs = them?.kills ?? opponent?.kills
     return VStack(spacing: 12) {
-      Text(RealtimeArenaPresentation.result(local: me?.kills, opponent: them?.kills))
+      Text(RealtimeArenaPresentation.result(local: mine, opponent: theirs, final: final))
         .font(.system(size: 42, weight: .black, design: .rounded)).tracking(4)
       HStack(spacing: 18) {
-        score(me, color: .mint)
+        score(mine, name: me?.displayName ?? controller.localPlayer?.displayName, color: .mint)
         Text("VS").font(.caption.bold()).foregroundStyle(.secondary)
-        score(them, color: .orange)
+        score(theirs, name: them?.displayName ?? opponent?.displayName, color: .orange)
       }
       Button("Return home", action: leave).buttonStyle(VKZPrimaryButtonStyle())
     }
@@ -406,10 +415,10 @@ struct RealtimeArenaView: View {
     .frame(maxWidth: .infinity)
   }
 
-  private func score(_ player: CombatWire.Player?, color: Color) -> some View {
+  private func score(_ kills: Int?, name: String?, color: Color) -> some View {
     VStack(spacing: 4) {
-      Text(player.map {String($0.kills)} ?? "–").font(.system(size: 36, weight: .heavy)).foregroundStyle(color)
-      Text(player?.displayName ?? "Player").font(.subheadline.bold()).lineLimit(1)
+      Text(kills.map {String($0)} ?? "–").font(.system(size: 36, weight: .heavy)).foregroundStyle(color)
+      Text(name ?? "Player").font(.subheadline.bold()).lineLimit(1)
     }
     .frame(maxWidth: .infinity).accessibilityElement(children: .combine)
   }

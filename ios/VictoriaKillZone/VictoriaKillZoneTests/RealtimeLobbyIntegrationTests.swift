@@ -4,6 +4,32 @@ import XCTest
 
 @MainActor
 final class RealtimeLobbyIntegrationTests: XCTestCase {
+  func testFinalLobbyResultEndsCameraRecoveryAndHonorsTiebreaks() async throws {
+    let client = ArenaLobbyClient()
+    let store = makeStore(client)
+    await store.performCreateDuel(combatMode: .durableObject)
+    client.emit(Self.snapshot(count: 2, phase: .running, geometry: QuickDuel.geometry))
+    try await until {store.realtimeArena != nil}
+    let arena = try XCTUnwrap(store.realtimeArena)
+    await arena.start()
+    XCTAssertTrue(arena.canRetryCamera)
+    let final = Self.snapshot(count: 2, phase: .finished, serverNow: 200, geometry: QuickDuel.geometry, winner: "p1")
+    client.emit(final)
+    try await until {arena.stage == .finished}
+    XCTAssertEqual(arena.finalMatch, final)
+    XCTAssertFalse(arena.canRetryCamera)
+    await arena.start()
+    XCTAssertEqual(arena.stage, .finished)
+    XCTAssertFalse(arena.eligibility.fire)
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 0, opponent: 0, final: arena.finalMatch), "DEFEAT")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 0, opponent: 0, final:
+      Self.snapshot(count: 2, phase: .finished, winner: "p0")), "VICTORY")
+    XCTAssertEqual(RealtimeArenaPresentation.result(local: 0, opponent: 0, final:
+      Self.snapshot(count: 2, phase: .finished)), "DRAW")
+    store.leave()
+    try await until {store.route == .home}
+  }
+
   func testGuestCanReopenTheSameCodeAfterReturningHomeWhileConnecting() async throws {
     let client = ArenaLobbyClient()
     let store = makeStore(client)
@@ -238,10 +264,11 @@ final class RealtimeLobbyIntegrationTests: XCTestCase {
     while !predicate(), Date() < deadline {try await Task.sleep(for: .milliseconds(5))}
     XCTAssertTrue(predicate())
   }
-  private static func snapshot(count: Int, phase: MatchPhase = .lobby, serverNow: Double = 100, geometry: String? = nil) -> MatchSnapshot {
+  private static func snapshot(count: Int, phase: MatchPhase = .lobby, serverNow: Double = 100,
+    geometry: String? = nil, winner: String? = nil) -> MatchSnapshot {
     .init(serverNow: serverNow,
       match: .init(id: "match", code: "ABC123", phase: phase, durationMs: 180_000, startsAt: nil, endsAt: nil,
-        combatMode: .durableObject, combatPhase: phase == .running ? .calibrating : nil, combatGeometry: geometry,
+        winnerPlayerId: winner, combatMode: .durableObject, combatPhase: phase == .running ? .calibrating : nil, combatGeometry: geometry,
         maxPlayers: 4),
       localPlayerId: "p0", players: (0..<count).map {
         .init(id: "p\($0)", displayName: "Player \($0)", role: $0 == 0 ? .host : .guest,
