@@ -577,6 +577,9 @@ final class LobbyStore: ObservableObject {
         realtimeArena = RealtimeArenaController(session: expectedSession,
           client: environment.gameSessionClient, targeting: environment.targetingSession)
       }
+      if snapshot.match.phase == .finished {
+        realtimeArena?.receiveResult(snapshot)
+      }
     } else {
       duel.receive(snapshot)
     }

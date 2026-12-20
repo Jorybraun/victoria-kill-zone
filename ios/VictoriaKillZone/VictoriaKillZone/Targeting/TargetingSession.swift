@@ -304,7 +304,7 @@ struct TargetingCameraRay: Equatable, Sendable {
 
 struct TargetingObservation: Equatable, Sendable {
   let capturedAt: Date
-  let bodyConfidence: Double
+  fileprivate(set) var bodyConfidence: Double
   let headConfidence: Double?
   let torsoConfidence: Double?
   let bodyBounds: NormalizedTargetingRect
@@ -544,21 +544,29 @@ struct TargetingStateMachine: Sendable {
     _ candidate: TargetingObservation, projection: VisionSightingProjection, evaluatedAt date: Date
   ) {
     var observation = candidate
+    if candidate.bodyConfidence < thresholds.bodyConfidence, let pose = candidate.pose2D,
+      let upperBody = projection.upperBodyConfidence(for: pose)
+    {
+      observation.bodyConfidence = upperBody
+    }
     // The snapshot exposes a previous 2D pose only for uninterrupted Vision
     // observations. Empty/ambiguous frames, AR takeover and resets clear it.
     if let previous = snapshot.pose2D, let last = snapshot.poseObservedAt,
       candidate.capturedAt > last, candidate.capturedAt.timeIntervalSince(last) <= 0.1,
       let pose = candidate.pose2D,
       let agreement = projection.agreement(between: previous, and: pose),
-      let skeleton = projection.skeleton(for: pose, confidence: agreement, capturedAt: candidate.capturedAt)
+      let skeleton = projection.skeleton(
+        for: agreement.pose, confidence: agreement.confidence, capturedAt: candidate.capturedAt)
     {
       observation.skeleton = skeleton
-      observation.sightingConfidence = agreement
+      observation.sightingConfidence = agreement.confidence
     }
-    ingest(observation, evaluatedAt: date)
+    // Only Quick Duel's measured colliders may benefit from the upper-body
+    // fallback. A low whole-pose score cannot authorize a classic 2D claim.
+    ingest(observation, evaluatedAt: date, allowAimClaim: candidate.bodyConfidence >= thresholds.bodyConfidence)
   }
 
-  mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date) {
+  mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date, allowAimClaim: Bool = true) {
     guard snapshot.state != .cameraFailed,
       lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
       return
@@ -574,7 +582,9 @@ struct TargetingStateMachine: Sendable {
     }
 
     let aimCandidate: (zone: TargetingHitZone, confidence: Double)?
-    if let zone3D = observation.aimZone3D {
+    if !allowAimClaim {
+      aimCandidate = nil
+    } else if let zone3D = observation.aimZone3D {
       let headIsConfident =
         observation.headConfidence.map { $0 >= thresholds.headConfidence } ?? true
       aimCandidate =

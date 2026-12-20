@@ -146,7 +146,72 @@ final class BodyTargetingGeometryTests: XCTestCase {
     swapped["rightShoulder"] = pose.joints["leftShoulder"]
     swapped["leftShoulder"] = pose.joints["rightShoulder"]
     XCTAssertEqual(camera.agreement(between: pose, and:
-      .init(joints: swapped, bones: pose.bones, imageAspect: pose.imageAspect)), 0)
+      .init(joints: swapped, bones: pose.bones, imageAspect: pose.imageAspect))?.confidence, 0)
+  }
+
+  func testStableNeckPreservesShouldersWithoutProjectingAnUnsteadyHead() throws {
+    let camera = projection(.landscapeRight)
+    var machine = TargetingStateMachine(now: capturedAt)
+    machine.sessionStarted(at: capturedAt)
+    func observe(_ time: Double, noseX: Double, neckX: Double) {
+      let now = capturedAt.addingTimeInterval(time)
+      var joints = upperBody().joints
+      joints["nose"] = .init(x: noseX, y: 0.6, confidence: 0.9)
+      joints["neck"] = .init(x: neckX, y: 0.5, confidence: 0.9)
+      let pose = TargetingPose2D(joints: joints, bones: TargetingPose2D.visionBones, imageAspect: 2)
+      machine.ingestVision(.init(capturedAt: now, bodyConfidence: 0.8, torsoConfidence: nil,
+        bodyBounds: .init(minX: 0.3, minY: 0.4, width: 0.25, height: 0.2), torsoBounds: nil,
+        pose2D: pose), projection: camera, evaluatedAt: now)
+    }
+
+    observe(0, noseX: 0.5, neckX: 0.5)
+    observe(0.06, noseX: 0.53, neckX: 0.51)
+    let body = try XCTUnwrap(machine.snapshot.skeleton)
+    XCTAssertEqual(machine.snapshot.confidence, 0.9, accuracy: 0.001)
+    XCTAssertNotNil(body.position(of: "left_arm_joint"))
+    XCTAssertNotNil(body.position(of: "right_arm_joint"))
+    XCTAssertNotNil(body.position(of: "neck_1_joint"))
+    XCTAssertNil(body.position(of: "head"))
+    XCTAssertFalse(body.bones.contains { $0.from == "head" || $0.to == "head" })
+    observe(0.12, noseX: 0.53, neckX: 0.51)
+    XCTAssertNotNil(machine.snapshot.skeleton?.position(of: "head"))
+    observe(0.18, noseX: 0.50, neckX: 0.48)
+    XCTAssertNil(machine.snapshot.skeleton)
+  }
+
+  func testWeakUnrelatedJointsDoNotDiscardTheFirstUpperBodySample() {
+    let camera = projection(.landscapeRight)
+    var machine = TargetingStateMachine(now: capturedAt)
+    machine.sessionStarted(at: capturedAt)
+    func observe(_ time: Double, neck: Double = 0.50) {
+      let now = capturedAt.addingTimeInterval(time)
+      let pose = TargetingPose2D(joints: [
+        "leftShoulder": .init(x: 0.45, y: 0.5, confidence: 0.52),
+        "rightShoulder": .init(x: 0.55, y: 0.5, confidence: 0.49),
+        "neck": .init(x: 0.5, y: 0.5, confidence: neck),
+        "leftWrist": .init(x: 0.3, y: 0.4, confidence: 0.22),
+        "rightWrist": .init(x: 0.7, y: 0.4, confidence: 0.25),
+      ], bones: TargetingPose2D.visionBones, imageAspect: 2)
+      let mean = pose.joints.values.map(\.confidence).reduce(0, +) / Double(pose.joints.count)
+      XCTAssertLessThan(mean, TargetingThresholds.phaseZero.bodyConfidence)
+      machine.ingestVision(.init(capturedAt: now, bodyConfidence: mean, torsoConfidence: nil,
+        bodyBounds: .init(minX: 0.3, minY: 0.4, width: 0.4, height: 0.1), torsoBounds: nil,
+        pose2D: pose), projection: camera, evaluatedAt: now)
+    }
+
+    observe(0)
+    XCTAssertNotNil(machine.snapshot.pose2D)
+    XCTAssertNil(machine.snapshot.skeleton)
+    XCTAssertEqual(machine.snapshot.confidence, 0.49)
+    observe(0.06)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    XCTAssertNil(machine.snapshot.aimClaim, "Weak whole-pose bounds cannot grant a classic limb hit")
+    XCTAssertNil(machine.snapshot.skeleton?.position(of: "leftHand"))
+    observe(0.12, neck: 0.44)
+    XCTAssertNil(machine.snapshot.pose2D)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.18)
+    XCTAssertNil(machine.snapshot.skeleton)
   }
 
   func testVisionUsesConsecutiveMeasuredShouldersWithoutCarryingJointsForward() throws {

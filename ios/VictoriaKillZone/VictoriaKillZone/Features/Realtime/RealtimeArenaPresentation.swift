@@ -3,9 +3,12 @@ import Foundation
 /// Player-facing descriptions derived from accepted state. These helpers never
 /// change authority eligibility, cooldowns, damage, or projectile timing.
 enum RealtimeArenaPresentation {
-  static func result(local: Int?, opponent: Int?) -> String {
-    guard let local, let opponent else {return "MATCH OVER"}
-    if local == opponent {return "DRAW"}
+  static func result(local: Int?, opponent: Int?, final: MatchSnapshot? = nil) -> String {
+    if let final, final.match.phase == .finished {
+      guard let winner = final.match.winnerPlayerId else {return "DRAW"}
+      return winner == final.localPlayerId ? "VICTORY" : "DEFEAT"
+    }
+    guard let local, let opponent, local != opponent else {return "MATCH OVER"}
     return local > opponent ? "VICTORY" : "DEFEAT"
   }
 

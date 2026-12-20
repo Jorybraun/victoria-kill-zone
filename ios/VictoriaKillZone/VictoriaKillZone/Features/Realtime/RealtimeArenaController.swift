@@ -20,6 +20,7 @@ final class RealtimeArenaController: ObservableObject {
   let targeting: any TargetingSession
   let combat: RealtimeCombatSession
   @Published private(set) var snapshot: CombatWire.Snapshot?
+  @Published private(set) var finalMatch: MatchSnapshot?
   @Published private(set) var targetingSnapshot = TargetingSnapshot.unavailable()
   @Published private(set) var associatedBody: RealtimeAssociatedBody?
   @Published private(set) var confirmedHits: [RealtimeHitFeedback] = []
@@ -85,13 +86,14 @@ final class RealtimeArenaController: ObservableObject {
 
   var startPending: Bool {commands.contains(.start)}
   var displayAmmo: Int {commands.availableAmmo(localPlayer?.ammo ?? 0)}
-  var canRetryCamera: Bool {started && message != nil && !cameraReady && !incompatibleRules}
+  var canRetryCamera: Bool {finalMatch == nil && started && message != nil && !cameraReady && !incompatibleRules}
   var canOpenCameraSettings: Bool {canRetryCamera && cameraPermissionDenied}
   var localPlayer: CombatWire.Player? {snapshot?.players.first {$0.playerId == session.playerId}}
   var isHost: Bool {localPlayer?.role == "host"}
   var matchTimeMs: Double? {combat.matchTimeMs}
   var worldReady: Bool {sceneActive && connection == .connected && combat.clockReady}
   var eligibility: RealtimeActionEligibility {
+    guard finalMatch == nil else {return .init(reason: "Match complete")}
     let fresh = lastSubmittedPose.map {pose in matchTimeMs.map {$0 >= pose.capturedAtMs && $0 - pose.capturedAtMs <= 100} ?? false} ?? false
     var result = RealtimeActionEligibility.evaluate(snapshot: snapshot, localPlayerID: session.playerId, clockReady: combat.clockReady,
       sceneActive: sceneActive, canSubmit: combat.canSubmitSpatialInput, poseFresh: fresh,
@@ -109,7 +111,7 @@ final class RealtimeArenaController: ObservableObject {
   }
   var stage: RealtimeArenaStage {
     if incompatibleRules {return .unavailable}
-    if snapshot?.phase == .finished || connection == .finished {return .finished}
+    if finalMatch != nil || snapshot?.phase == .finished || connection == .finished {return .finished}
     if message != nil || (connectionIssue != nil && connection == .disconnected) {return .unavailable}
     if connection == .retrying {return .reconnecting}
     if connection != .connected {return .connecting}
@@ -119,8 +121,22 @@ final class RealtimeArenaController: ObservableObject {
     return snapshot?.phase == .paused ? .paused : .awaitingMembers
   }
 
+  // The lobby subscription survives a lost camera or combat socket. It also
+  // carries the official tiebreak decision that the socket score lacks.
+  func receiveResult(_ value: MatchSnapshot) {
+    guard value.match.phase == .finished, value.match.id == session.matchId,
+      value.localPlayerId == session.playerId else {return}
+    let firstResult = finalMatch == nil
+    finalMatch = value
+    guard firstResult else {return}
+    setTriggerHeld(false)
+    retryTask?.cancel()
+    Task {await stop()}
+  }
+
   func start() async {
     if let stopTask {await stopTask.value}
+    guard finalMatch == nil else {return}
     if started {await startTask?.value; return}
     started = true; message = nil; incompatibleRules = false; generation += 1; let token = generation
     diagnostics.reset(at: Date()); lastDiagnosticStage = nil
@@ -254,7 +270,7 @@ final class RealtimeArenaController: ObservableObject {
     }
   }
   func retryConnection() {
-    guard cameraReady, sceneActive, !firstFramePending, !incompatibleRules else {return}
+    guard finalMatch == nil, cameraReady, sceneActive, !firstFramePending, !incompatibleRules else {return}
     setTriggerHeld(false)
     combat.retryConnection()
   }

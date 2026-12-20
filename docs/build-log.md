@@ -1,5 +1,13 @@
 # Build log
 
+## Quick Duel tracking and results follow-up — 2026-12-20
+
+Targeting accepted the Vision geometry, session and geometry-test handoff. A stable neck can now corroborate both shoulders while the head moves. The unstable head is excluded from hits. Weak unrelated landmarks no longer veto a qualifying upper body. The same 13-second recording at 15 samples/s produced 91 eligible frames on the right and 33 on the left, including transitions and eliminations.
+
+Integration wired the final Convex snapshot into the lobby, match controller and result presentation. The recorded winner settles tied kill counts. Results remain available after camera failure, with final scores and no live controls or persistent damage flash. No backend or wire changes.
+
+All 59 focused tests passed. A temporary Mac replay looped frames 610 and 612 from each side of the original recording with fixed camera transforms. Two Swift clients on the live service joined, waited for both cameras, started without a scan, refused an empty shot, lost and reacquired a sighting, agreed on a torso hit, reloaded, returned fire, scored and respawned. Physical tracking, sustained performance, live cover and OTA installation remain open.
+
 ## Quick Duel Vision replay — 2026-12-20
 
 Integration handed the follow-up to iOS targeting for the Vision projection, session and geometry tests. The previous synthetic match supplied a complete skeleton, skipping landmark detection. On a Mac, a temporary harness sampled each half of `pitch/assets/pew-pew-dual-pov.mp4` once per second. Vision reported one person at 46 of 156 timestamps. All 46 had average point confidence below 0.8. The previous fallback produced no eligible skeletons.
