@@ -55,6 +55,11 @@ final class RealtimeCombatSessionTests: XCTestCase {
       let count = socket.pingCount
       time.advance(by: 750)
       try await until {socket.pingCount > count || socket.closeCount > 0}
+      // Sending a ping does not mean its queued response has reached the
+      // replica. Do not advance the test clock by another 750 ms mid-reply.
+      if socket.closeCount == 0 {
+        try await waitForInboundBarrier(socket, game: game, context: "slow link")
+      }
       XCTAssertEqual(socket.closeCount, 0)
       if socket.closeCount != 0 {return}
       XCTAssertNil(game.submit(.reload))
@@ -379,12 +384,16 @@ final class RealtimeCombatSessionTests: XCTestCase {
 
   private func drainClockReplies(_ socket: ScriptedCombatSocket, game: RealtimeCombatSession, context: String) async throws {
     socket.automaticallyRepliesToPings = false
+    try await waitForInboundBarrier(socket, game: game, context: context)
+    XCTAssertTrue(game.clockReady, context)
+  }
+
+  private func waitForInboundBarrier(_ socket: ScriptedCombatSocket, game: RealtimeCombatSession, context: String) async throws {
     let revision = game.snapshotRevision
-    // The stream is FIFO. Observing this baseline proves every pong already
-    // yielded by bootstrap has been consumed before the fake clock advances.
+    // The stream is FIFO. Observing this baseline proves that all earlier
+    // replies were consumed before the fake clock advances.
     socket.output?.yield(.snapshot(socket.initialSnapshot, eventSequence: 0, clientSequence: 0, release: nil))
     try await until(context: "\(context): queued pong receive barrier") {game.snapshotRevision > revision}
-    XCTAssertTrue(game.clockReady, context)
   }
 
   func testPermanentTicketFailureStopsAutomaticRetryAndExplicitRetryRefreshesAccess() async throws {
