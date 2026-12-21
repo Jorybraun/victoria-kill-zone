@@ -31,8 +31,21 @@ final class RealtimeCombatTests: XCTestCase {
     XCTAssertFalse(clock.isReady(at: 1560, sighting: true), "A new offset jump blocks input immediately")
   }
 
+  func testSightingSurvivesOneSlowReplyWithUnchangedOutboundTime() {
+    var clock = CombatClock()
+    for index in 0..<5 {
+      let sent = Double(1000 + index * 100)
+      clock.observe(localSentMs: sent, serverReceivedMs: sent + 30, serverSentMs: sent + 30, localReceivedMs: sent + 60)
+    }
+    XCTAssertTrue(clock.isReady(at: 1460, sighting: true))
+    clock.observe(localSentMs: 1500, serverReceivedMs: 1530, serverSentMs: 1530, localReceivedMs: 1605)
+    XCTAssertTrue(clock.isReady(at: 1605, sighting: true), "One delayed reply still agrees with the established clock interval")
+    XCTAssertEqual(clock.offsetMs, 0)
+    XCTAssertFalse(clock.isReady(at: 1605))
+  }
+
   func testSightingRejectsExcessLatencyJitterAndSparseSamples() {
-    for (rtt, spacing, offsets) in [(90.0, 100.0, [0,0,0,0,0]),
+    for (rtt, spacing, offsets) in [(150.0, 100.0, [0,0,0,0,0]),
       (60, 100, [0,18,-17,16,0]), (60, 2000, [0,0,0,0,0])] {
       var clock = CombatClock()
       for (index, delta) in offsets.enumerated() {
@@ -41,6 +54,57 @@ final class RealtimeCombatTests: XCTestCase {
         clock.observe(localSentMs: sent, serverReceivedMs: server, serverSentMs: server, localReceivedMs: sent + rtt)
       }
       XCTAssertFalse(clock.isReady(at: 1000 + 4 * spacing + rtt, sighting: true))
+    }
+  }
+
+  func testOnlyEstablishedSightingMayBridgeBriefJitter() {
+    var clock = CombatClock()
+    for (i, drift) in [0.0, 0, 0, 0, 0, 15, -14, 0, 16, -18, 17].enumerated() {
+      let sent = 1000 + Double(i) * 550
+      let server = sent + 45 + drift
+      clock.observe(localSentMs: sent, serverReceivedMs: server, serverSentMs: server, localReceivedMs: sent + 90)
+      if i == 4 {XCTAssertTrue(clock.isReady(at: sent + 90, sighting: true))}
+      if i == 8 {
+        XCTAssertFalse(clock.isReady(at: sent + 90, sighting: true))
+        XCTAssertTrue(clock.isReady(at: sent + 90, sighting: true, maintaining: true))
+        XCTAssertFalse(clock.isReady(at: sent + 90, maintaining: true))
+      }
+      if i == 10 {XCTAssertFalse(clock.isReady(at: sent + 90, sighting: true, maintaining: true))}
+    }
+  }
+
+  func testOneLateWorkerTickCannotReplaceOrRefreshAnEstablishedClock() {
+    var clock = CombatClock()
+    for index in 0..<5 {
+      let sent = Double(1000 + index * 100)
+      clock.observe(localSentMs: sent, serverReceivedMs: sent + 45, serverSentMs: sent + 45, localReceivedMs: sent + 90)
+    }
+    XCTAssertTrue(clock.isReady(at: 1490, sighting: true))
+    // A faster ping with the server clock 40 ms behind would otherwise
+    // displace the working estimate as the new minimum-latency sample.
+    XCTAssertFalse(clock.observe(localSentMs: 2000, serverReceivedMs: 2000,
+      serverSentMs: 2000, localReceivedMs: 2080, sighting: true, maintaining: true))
+    XCTAssertEqual(clock.lastSampleAtMs, 1490)
+    XCTAssertEqual(clock.offsetMs, 0)
+    XCTAssertTrue(clock.isReady(at: 2080, sighting: true, maintaining: true))
+    XCTAssertTrue(clock.observe(localSentMs: 3200, serverReceivedMs: 3200,
+      serverSentMs: 3200, localReceivedMs: 3280, sighting: true, maintaining: true))
+    XCTAssertFalse(clock.isReady(at: 3280, sighting: true, maintaining: true))
+  }
+
+  func testRecurringFastButLateHandshakeSampleCannotStrandDuel() {
+    var clock = CombatClock()
+    for index in 0..<21 {
+      let sent = Double(1000 + index * 300)
+      let late = index % 10 == 0
+      let server = sent + (late ? 0 : 45)
+      let now = sent + (late ? 80 : 90)
+      clock.observe(localSentMs: sent, serverReceivedMs: server, serverSentMs: server, localReceivedMs: now,
+        sighting: true, maintaining: index > 4)
+      if index >= 4 {
+        XCTAssertTrue(clock.isReady(at: now, sighting: true, maintaining: index > 4))
+        XCTAssertEqual(clock.offsetMs, 0)
+      }
     }
   }
 

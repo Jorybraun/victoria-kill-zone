@@ -49,6 +49,7 @@ final class RealtimeCombatSession: ObservableObject {
   private var replica: CombatReplica?
   private var clock = CombatClock()
   private var clockRecoveryDeadline: Double?
+  private var timingStartedAt: Double?
   private var pending: [Int:CombatWire.Envelope] = [:]
   private var outgoing: [CombatWire.Envelope] = []
   private var pings: [String:Double] = [:]
@@ -67,11 +68,15 @@ final class RealtimeCombatSession: ObservableObject {
   }
 
   var matchTimeMs: Double? {clock.matchTime(at:localNow())}
+  var timingDelayed: Bool {
+    guard state == .connected, !clockReady, let timingStartedAt else {return false}
+    return localNow() - timingStartedAt >= 3000
+  }
   var localPlayer: CombatWire.Player? {snapshot?.players.first(where:{$0.playerId == session?.playerId})}
   var hasCommandCapacity: Bool {pending.count < 32}
   var pendingCommandIDs: Set<String> {Set(pending.values.map(\.commandId))}
   private func clockIsReady(at now: Double) -> Bool {
-    clock.isReady(at: now, sighting: snapshot?.rules.geometry == "sighting")
+    clock.isReady(at: now, sighting: snapshot?.rules.geometry == "sighting", maintaining: clockReady)
   }
   var canSubmitSpatialInput: Bool {
     state == .connected && clockReady && clockIsReady(at: localNow())
@@ -230,12 +235,11 @@ final class RealtimeCombatSession: ObservableObject {
     ticker?.cancel(); ticker=nil; writerGeneration += 1; writer?.cancel(); writer=nil
     transport?.close(); transport=nil
     outgoing.removeAll(); pings.removeAll(); receivedSnapshot=false
-    clockRecoveryDeadline=nil
+    clockRecoveryDeadline=nil; timingStartedAt=nil
     clock.reset(); clockReady=false; clockUncertaintyMs = .infinity
   }
 
-  /// Before arming, a brief scheduling delay needs new clock evidence, not a
-  /// new socket. No unresolved command may be able to arm or start the player.
+  /// Recover timing on the authenticated socket while the player is present.
   private var canRecoverClock: Bool {
     guard receivedSnapshot, localPlayer?.connected == true else {return false}
     return true
@@ -244,13 +248,21 @@ final class RealtimeCombatSession: ObservableObject {
   private func beginClockRecovery(at now: Double) -> Bool {
     guard clockRecoveryDeadline == nil, canRecoverClock, now.isFinite else {return false}
     clockRecoveryDeadline=now + 5000
+    timingStartedAt=now
     clock.reset(); pings.removeAll(); clockReady=false; clockUncertaintyMs = .infinity
     return true
   }
 
   private func clockRecoveryIsValid(at now: Double) -> Bool {
-    guard let deadline = clockRecoveryDeadline else {return true}
-    return now.isFinite && now < deadline && canRecoverClock
+    guard let deadline = clockRecoveryDeadline else {
+      // Initial admission used to have no timeout, even on a silent socket.
+      guard let timingStartedAt, now - timingStartedAt >= 8000 else {return true}
+      return receivedSnapshot && clock.receivingReplies(at: now)
+    }
+    guard now.isFinite && canRecoverClock else {return false}
+    // Closing a working socket pauses the other player too. Retain it for
+    // Quick Duel when valid replies are arriving but their timing is noisy.
+    return now < deadline || (snapshot?.rules.geometry == "sighting" && clock.receivingReplies(at: now))
   }
 
   private func receive(_ message: CombatWire.ServerMessage) async throws {
@@ -274,7 +286,11 @@ final class RealtimeCombatSession: ObservableObject {
         }
       }
       if changedEpoch && clockRecoveryDeadline != nil {throw CombatTransportError.disconnected}
-      if changedEpoch {pending.removeAll(); outgoing.removeAll(); clock.reset(); clockReady=false}
+      if changedEpoch {
+        pending.removeAll(); outgoing.removeAll()
+        pings.removeAll()
+        clock.reset(); clockReady=false; timingStartedAt=localNow()
+      }
       pending=pending.filter {$0.key > clientSequence && $0.value.authorityEpoch == next.authorityEpoch && $0.value.frameEpoch == next.frameEpoch}
       let replay=pending.values.sorted {$0.clientSequence < $1.clientSequence}
       // A missing locally retained sequence cannot be fabricated. A fresh snapshot
@@ -318,10 +334,10 @@ final class RealtimeCombatSession: ObservableObject {
     case .pong(let nonce,let sent,let received,let serverSent):
       guard let localSent=pings.removeValue(forKey:nonce), localSent == sent else {return}
       let wasReady = clockReady
-      _ = clock.observe(localSentMs:localSent,serverReceivedMs:received,serverSentMs:serverSent,localReceivedMs:localNow())
+      _ = clock.observe(localSentMs:localSent,serverReceivedMs:received,serverSentMs:serverSent,
+        localReceivedMs:localNow(), sighting:snapshot?.rules.geometry == "sighting", maintaining:wasReady)
       clockReady=clockIsReady(at:localNow()); clockUncertaintyMs=clock.uncertaintyMs
-      if clockRecoveryDeadline != nil && clockReady {clockRecoveryDeadline=nil}
-      // Armed players still close immediately to revoke authority readiness.
+      if clockReady && receivedSnapshot {clockRecoveryDeadline=nil; timingStartedAt=nil}
       if wasReady && !clockReady && !beginClockRecovery(at: localNow()) {
         throw CombatTransportError.disconnected
       }
@@ -360,12 +376,19 @@ final class RealtimeCombatSession: ObservableObject {
   private func startClockPump(generation current: Int) {
     ticker?.cancel()
     guard let activeTransport = transport else {return}
+    timingStartedAt = localNow()
     ticker=Task { [weak self] in
       var count=0
       while !Task.isCancelled {
         guard let self, self.generation == current else {return}
         let now=self.localNow(), nonce=UUID().uuidString
         guard self.clockRecoveryIsValid(at: now) else {activeTransport.close(); return}
+        // The WebSocket upgrade can queue all five bootstrap pings behind
+        // one handshake. Start measuring only after the authority baseline.
+        if !self.receivedSnapshot {
+          do {try await Task.sleep(for: .milliseconds(20))} catch {return}
+          continue
+        }
         self.pings=self.pings.filter {now - $0.value <= 5000}
         let wasReady = self.clockReady
         self.clockReady=self.clockIsReady(at:now)
@@ -376,7 +399,8 @@ final class RealtimeCombatSession: ObservableObject {
           count += 1
           // Two samples per second respect the server's existing ping budget,
           // including recovery immediately after the initial five-ping burst.
-          let interval = self.clockRecoveryDeadline != nil ? 500 : count < 5 ? 100 : 1000
+          let frequent = self.snapshot?.rules.geometry == "sighting" || !self.clockReady
+          let interval = count < 5 ? 100 : frequent ? 550 : 1000
           try await Task.sleep(for:.milliseconds(interval))
         } catch {
           guard self.generation == current else {return}

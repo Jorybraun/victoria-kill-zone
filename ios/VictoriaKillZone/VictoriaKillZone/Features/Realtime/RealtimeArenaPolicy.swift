@@ -19,7 +19,7 @@ enum RealtimeArenaStage: Equatable {
 
 struct RealtimeActionEligibility: Equatable {
   var fire = false
-  /// A touch may span a cooldown. Only a fresh, eligible frame can fire.
+  /// A touch may span cooldown or a brief frame gap. Only fresh frames fire.
   var canHoldFire = false
   var reload = false
   var shield = false
@@ -31,12 +31,12 @@ struct RealtimeActionEligibility: Equatable {
   /// with a fresh local pose is the entire readiness gate.
   static func evaluate(snapshot: CombatWire.Snapshot?, localPlayerID: String, clockReady: Bool,
                        sceneActive: Bool, canSubmit: Bool, poseFresh: Bool,
-                       localFireAtMs: Double?, matchTimeMs: Double?) -> Self {
+                       localFireAtMs: Double?, matchTimeMs: Double?, canWaitForFrame: Bool = false) -> Self {
     guard let snapshot, let now = matchTimeMs, now.isFinite, let player = snapshot.players.first(where: {$0.playerId == localPlayerID}) else {return Self()}
     guard sceneActive, clockReady, canSubmit else {return Self(reason: "Synchronizing")}
     guard player.connected else {return Self(reason: "Waiting for opponent")}
-    guard poseFresh else {return Self(reason: "Camera tracking unavailable")}
     if snapshot.phase == .calibrating || snapshot.phase == .paused {
+      guard poseFresh else {return Self(reason: "Camera tracking unavailable")}
       return Self(begin: snapshot.roundStartedAtMs == nil && player.role == "host"
         && snapshot.players.allSatisfy(\.connected), reason: "Waiting for opponent")
     }
@@ -48,6 +48,9 @@ struct RealtimeActionEligibility: Equatable {
     let lastFire = max(player.lastFireAtMs ?? -.infinity, localFireAtMs ?? -.infinity)
     let cooldown = now - lastFire < snapshot.rules.weapon.cooldownMs
     let armed = !shielding && !reloading && player.ammo > 0
+    guard poseFresh else {
+      return Self(canHoldFire: armed && canWaitForFrame, reason: "Camera tracking unavailable")
+    }
     return Self(fire: armed && !cooldown, canHoldFire: armed,
       reload: !shielding && !reloading && player.ammo < snapshot.rules.weapon.magazine,
       shield: shielding || (!reloading && player.shield.cooldownUntilMs <= now),

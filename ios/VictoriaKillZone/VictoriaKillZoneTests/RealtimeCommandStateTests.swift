@@ -5,6 +5,19 @@ import XCTest
 final class RealtimeCommandStateTests: XCTestCase {
   private let now = Date(timeIntervalSince1970: 5000)
 
+  func testLatePositionIsDistinctFromLosingSightAndReturnsTheRound() {
+    var state = RealtimeCommandState()
+    for reason in ["poseStale", "poseMismatch", "trackingLost"] {
+      state.queued(.fire, id: reason)
+      state.resolve(id: reason, accepted: false, reason: reason, at: now)
+      XCTAssertTrue(state.notice?.contains("Hold Fire") == true)
+      XCTAssertEqual(state.availableAmmo(8), 8)
+    }
+    state.queued(.reload, id: "reload")
+    state.resolve(id: "reload", accepted: false, reason: "poseStale", at: now)
+    XCTAssertEqual(state.notice, "Camera update arrived late. Try again.")
+  }
+
   func testAcceptedShotClearsNoSightingAndCannotBeOverwrittenByOldResult() {
     var state = RealtimeCommandState()
     for id in ["a", "b", "c"] { state.queued(.fire, id: id) }

@@ -60,8 +60,10 @@ struct RealtimeCommandState {
     switch reason {
     case "notReady" where action == .start:
       "Keep the game open on both phones. The host will retry automatically."
-    case "notReady", "trackingLost", "poseStale", "poseMismatch":
-      "Keep your opponent in view while the camera catches up."
+    case "poseStale":
+      action == .fire ? "Camera update arrived late. Hold Fire to try again." : "Camera update arrived late. Try again."
+    case "notReady", "trackingLost", "poseMismatch":
+      action == .fire ? "Waiting for a fresh camera position. Hold Fire to try again." : "Waiting for a fresh camera position. Try again."
     case "notAlive": "You can act again after respawning."
     case "protected": "Wait for spawn protection to end."
     case "cooldown": "The weapon is recharging."
