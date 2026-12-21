@@ -1,9 +1,109 @@
 import Foundation
 import XCTest
+#if os(iOS)
+import UIKit
+#endif
 @testable import VictoriaKillZone
 
 final class RealtimeArenaTests: XCTestCase {
   private let date = Date(timeIntervalSince1970: 2000)
+
+  @MainActor
+  func testCameraDeliveryLagDoesNotStrandHostOrDropShortTap() async throws {
+    let socket = ArenaSightingSocket()
+    let camera = ArenaSightingCamera()
+    // Each new frame is usable. The previous 50 ms pump's frame is already
+    // over 100 ms old by the time the controller decides whether to start.
+    await camera.setLatency(0.060)
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: camera, makeTransport: {socket})
+    await controller.start()
+    defer {Task {await controller.stop()}}
+    try await waitFor {controller.stage == .running && controller.eligibility.fire}
+    #if os(iOS)
+    let trigger = RealtimeFireControl(controller: controller, enabled: true).makeTrigger()
+    trigger.sendActions(for: .touchDown)
+    trigger.sendActions(for: .touchUpInside)
+    #else
+    controller.setTriggerHeld(true)
+    controller.setTriggerHeld(false)
+    #endif
+    XCTAssertEqual(controller.localShotSequence, 1)
+    XCTAssertFalse(controller.triggerHeld)
+    let log = controller.diagnosticEvents()
+    XCTAssertEqual(log.filter { $0.kind == "trigger" }.map(\.detail), ["pressed", "released"])
+    XCTAssertTrue(log.contains { $0.kind == "tracking" && $0.detail.contains("sighting=false") })
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(controller.localShotSequence, 1)
+    let actions = socket.sentMessages.compactMap { message -> String? in
+      guard case .command(let item) = message else {return nil}
+      switch item.command {
+      case .pose: return "pose"
+      case .start: return "start"
+      case .fire: return "fire"
+      default: return nil
+      }
+    }
+    XCTAssertEqual(actions.first, "pose")
+    XCTAssertEqual(actions.filter {$0 == "start"}.count, 1)
+    XCTAssertEqual(actions.filter {$0 == "fire"}.count, 1)
+    await camera.setLatency(0.15)
+    try await waitFor {controller.targetingSnapshot.cameraRay.map {Date().timeIntervalSince($0.capturedAt) >= 0.14} == true}
+    XCTAssertFalse(controller.eligibility.fire)
+    controller.setTriggerHeld(true)
+    XCTAssertFalse(controller.triggerHeld)
+    XCTAssertEqual(controller.localShotSequence, 1)
+  }
+
+  @MainActor
+  func testHoldSurvivesClockRecoveryButNeverFiresWhileTimingIsInvalid() async throws {
+    let socket = ArenaSightingSocket()
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: ArenaSightingCamera(), makeTransport: {socket})
+    await controller.start()
+    defer {Task {await controller.stop()}}
+    try await waitFor {controller.stage == .running && controller.eligibility.fire}
+    controller.setTriggerHeld(true)
+    socket.offsetOnNextPing = 250
+    try await waitFor {controller.holdingThroughClockSync}
+    let pausedCount = controller.localShotSequence
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertTrue(controller.holdingThroughClockSync)
+    XCTAssertFalse(controller.eligibility.fire)
+    XCTAssertEqual(controller.localShotSequence, pausedCount)
+    try await waitFor {controller.localShotSequence > pausedCount}
+    XCTAssertEqual(controller.stage, .running)
+    controller.setSceneActive(false)
+    XCTAssertFalse(controller.triggerHeld)
+    XCTAssertFalse(controller.holdingThroughClockSync)
+  }
+
+  @MainActor
+  func testHoldDuringCooldownFiresOnlyIfStillPressedWhenReady() async throws {
+    let socket = ArenaSightingSocket()
+    let controller = RealtimeArenaController(
+      session: .init(matchId: "match", code: "ABC123", playerId: "p1", sessionSecret: UUID().uuidString),
+      client: ArenaTestTicketClient(), targeting: ArenaSightingCamera(), makeTransport: {socket})
+    await controller.start()
+    defer {Task {await controller.stop()}}
+    try await waitFor {controller.stage == .running && controller.eligibility.fire}
+    controller.fireOnce()
+    XCTAssertFalse(controller.eligibility.fire)
+    XCTAssertTrue(controller.eligibility.canHoldFire)
+    controller.setTriggerHeld(true)
+    controller.setTriggerHeld(false)
+    try await waitFor {controller.eligibility.fire}
+    XCTAssertEqual(controller.localShotSequence, 1)
+    controller.fireOnce()
+    controller.setTriggerHeld(true)
+    XCTAssertEqual(controller.localShotSequence, 2)
+    XCTAssertTrue(controller.triggerHeld)
+    try await waitFor {controller.localShotSequence >= 3}
+    controller.setTriggerHeld(false)
+    XCTAssertEqual(controller.localShotSequence, 3)
+  }
 
   @MainActor
   func testLeavingDuringCameraRetryCannotRestartTheCamera() async throws {
@@ -465,6 +565,8 @@ private actor ArenaSightingCamera: TargetingSession {
   private nonisolated let streamPair = AsyncStream<TargetingSnapshot>.makeStream()
   private var cameraTask: Task<Void, Never>?
   private var x = 0.0
+  private var latency = 0.0
+  func setLatency(_ value: TimeInterval) {latency = value}
   func move(to x: Double) { self.x = x }
 
   nonisolated func snapshots() -> AsyncStream<TargetingSnapshot> {streamPair.stream}
@@ -480,7 +582,7 @@ private actor ArenaSightingCamera: TargetingSession {
       while !Task.isCancelled {
         let now = Date()
         let ray = TargetingCameraRay(origin: .init(x: x, y: 0, z: 0),
-          direction: .init(x: 0, y: 0, z: -1), capturedAt: now)
+          direction: .init(x: 0, y: 0, z: -1), capturedAt: now.addingTimeInterval(-latency))
         continuation.yield(TargetingSnapshot(state: .searching, bodyDetected: false,
           torsoDetected: false, confidence: 0, observedAt: now, poseObservedAt: nil,
           bodyBounds: nil, torsoBounds: nil, headRegion: nil, torsoRegion: nil,
@@ -519,6 +621,8 @@ private final class ArenaSightingSocket: CombatSocketConnecting {
   var initialSnapshot = RealtimeCombatTests.snapshot()
   var eventSequence = 0
   let serverTime = 5000.0
+  private var firstPing: Double?
+  var offsetOnNextPing = 0.0
 
   init() {
     initialSnapshot.rules.geometry = "sighting"
@@ -539,8 +643,14 @@ private final class ArenaSightingSocket: CombatSocketConnecting {
     sentMessages.append(message)
     switch message {
     case .ping(let nonce, let sent):
+      if firstPing == nil {firstPing = sent}
+      let time = serverTime + (sent - (firstPing ?? sent)) + offsetOnNextPing
+      // The discontinuity must disagree with a previous low-latency
+      // sample, not itself become the clock's minimum-RTT reference.
+      if offsetOnNextPing != 0 {try await Task.sleep(for: .milliseconds(20))}
+      offsetOnNextPing = 0
       output?.yield(.pong(nonce: nonce, clientSentAtMs: sent,
-        serverReceivedAtMs: serverTime, serverSentAtMs: serverTime))
+        serverReceivedAtMs: time, serverSentAtMs: time))
     case .command(let envelope):
       if case .start = envelope.command {
         var running = initialSnapshot

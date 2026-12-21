@@ -59,7 +59,7 @@ struct RealtimeCommandState {
   private static func explanation(for reason: String?, action: Action) -> String {
     switch reason {
     case "notReady" where action == .start:
-      "Keep every player and their phone visible, then try Begin match again."
+      "Keep the game open on both phones. The host will retry automatically."
     case "notReady", "trackingLost", "poseStale", "poseMismatch":
       "Keep your opponent in view while the camera catches up."
     case "notAlive": "You can act again after respawning."
@@ -71,7 +71,7 @@ struct RealtimeCommandState {
     case "abilityCooldown": "That ability is recharging."
     case "projectileLimit": "Too many shots are in flight. Try again shortly."
     case "tooLate", "futureInput": "The action arrived outside the timing window. Try again."
-    case "noSighting": "No target in view."
+    case "noSighting": "Shot blocked. Fire when the crosshair turns green."
     case "ambiguousTarget": "Too many players in view."
     case "notHost": "Only the host can begin the match."
     case "notRunning": "The match must be running before you can act."

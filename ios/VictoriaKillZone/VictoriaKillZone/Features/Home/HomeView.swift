@@ -3,6 +3,7 @@ import SwiftUI
 struct HomeView: View {
   @ObservedObject var store: LobbyStore
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @State private var hasLastMatch = false
 
   var body: some View {
     ScrollView {
@@ -112,6 +113,17 @@ struct HomeView: View {
         .font(.footnote)
         .foregroundStyle(VKZPalette.textMuted)
 
+      if hasLastMatch {
+        VStack(alignment: .leading, spacing: 2) {
+          ShareLink(item: MatchDiagnostics.persistedURL) {
+            Label("Share last match diagnostics", systemImage: "square.and.arrow.up")
+              .font(.footnote.bold()).frame(minHeight: 44)
+          }
+          Text("Includes camera status, controls and connection events. No video or location.")
+            .font(.footnote).foregroundStyle(VKZPalette.textMuted)
+        }
+      }
+
       NavigationLink("Credits") { GameCreditsView() }
         .font(.footnote)
         .foregroundStyle(VKZPalette.textMuted)
@@ -122,6 +134,7 @@ struct HomeView: View {
     .frame(maxWidth: .infinity)
     }
     .scrollDismissesKeyboard(.interactively)
+    .onAppear {hasLastMatch = FileManager.default.fileExists(atPath: MatchDiagnostics.persistedURL.path)}
   }
 
   @ViewBuilder private var modeFacts: some View {

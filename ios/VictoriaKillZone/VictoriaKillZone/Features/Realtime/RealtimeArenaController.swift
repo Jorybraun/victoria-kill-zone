@@ -57,6 +57,8 @@ final class RealtimeArenaController: ObservableObject {
   private var lastLocalFireAtMs: Double?
   private var diagnostics = MatchDiagnostics(startedAt: Date())
   private var lastDiagnosticStage: RealtimeArenaStage?
+  private var lastTrackingSample = Date.distantPast
+  private var lastSighting = Date.distantPast
 
   init(session: PlayerSession, client: any GameSessionClient, targeting: any TargetingSession,
        makeTransport: @escaping @MainActor () -> any CombatSocketConnecting = {CombatSocketTransport()},
@@ -78,6 +80,7 @@ final class RealtimeArenaController: ObservableObject {
       self.recordStageTransition()
       if state != .connected {
         self.setTriggerHeld(false); self.associatedBody = nil
+        self.lastSubmittedPose = nil; self.lastPoseDate = nil
       }
     }.store(in: &subscriptions)
   }
@@ -92,19 +95,37 @@ final class RealtimeArenaController: ObservableObject {
   var isHost: Bool {localPlayer?.role == "host"}
   var matchTimeMs: Double? {combat.matchTimeMs}
   var worldReady: Bool {sceneActive && connection == .connected && combat.clockReady}
+  /// Keep UIKit's active touch alive during clock recovery on the same
+  /// socket. Actual fire always requires a synchronized clock and fresh pose.
+  var holdingThroughClockSync: Bool {
+    triggerHeld && stage == .paused && sceneActive && connection == .connected
+      && !combat.clockReady && snapshot?.phase == .running && (localPlayer?.health ?? 0) > 0
+  }
+  var aimHint: String? {
+    guard stage == .running, associatedBody == nil, now.timeIntervalSince(lastSighting) >= 1 else {return nil}
+    if !cameraIsFresh(at: Date()) {return "Hold steady while the camera catches up."}
+    return "Keep both shoulders in view. Fire when the crosshair turns green."
+  }
+
+  private func cameraIsFresh(at date: Date) -> Bool {
+    guard let ray = targetingSnapshot.cameraRay else {return false}
+    return RealtimeAssociationPolicy.fresh(ray.capturedAt, at: date)
+  }
   var eligibility: RealtimeActionEligibility {
     guard finalMatch == nil else {return .init(reason: "Match complete")}
-    let fresh = lastSubmittedPose.map {pose in matchTimeMs.map {$0 >= pose.capturedAtMs && $0 - pose.capturedAtMs <= 100} ?? false} ?? false
+    // Actions send the current camera ray synchronously. The previous 20 Hz
+    // upload may already be stale when a newer, usable camera frame arrives.
+    let fresh = cameraIsFresh(at: Date())
     var result = RealtimeActionEligibility.evaluate(snapshot: snapshot, localPlayerID: session.playerId, clockReady: combat.clockReady,
       sceneActive: sceneActive, canSubmit: combat.canSubmitSpatialInput, poseFresh: fresh,
       localFireAtMs: lastLocalFireAtMs, matchTimeMs: matchTimeMs)
     if commands.contains(.reload) || commands.contains(.shield) {
-      result.fire = false; result.reload = false; result.shield = false; result.reason = "Confirming action"
+      result.fire = false; result.canHoldFire = false; result.reload = false; result.shield = false; result.reason = "Confirming action"
     }
     if commands.contains(.slowField) {result.slowField = false}
     if startPending {result.begin = false; result.reason = "Starting match"}
     if displayAmmo == 0 {
-      result.fire = false
+      result.fire = false; result.canHoldFire = false
       if (localPlayer?.ammo ?? 0) > 0 {result.reason = "Confirming shots"}
     }
     return result
@@ -140,6 +161,7 @@ final class RealtimeArenaController: ObservableObject {
     if started {await startTask?.value; return}
     started = true; message = nil; incompatibleRules = false; generation += 1; let token = generation
     diagnostics.reset(at: Date()); lastDiagnosticStage = nil
+    lastTrackingSample = .distantPast
     recordStageTransition()
     let task = Task { [weak self] in
       guard let self else {return}
@@ -332,13 +354,25 @@ final class RealtimeArenaController: ObservableObject {
     lastLocalFireAtMs = time; localShotSequence += 1
   }
   func setTriggerHeld(_ held: Bool) {
-    if !held {triggerHeld = false; triggerTask?.cancel(); triggerTask = nil; return}
-    guard triggerTask == nil, eligibility.fire else {return}
-    triggerHeld = true; fireOnce()
+    if !held {
+      guard triggerHeld else {return}
+      diagnostics.record("trigger", "released", at: Date())
+      triggerHeld = false; triggerTask?.cancel(); triggerTask = nil; return
+    }
+    guard triggerTask == nil, stage == .running else {return}
+    let allowed = eligibility
+    guard allowed.canHoldFire else {
+      diagnostics.record("trigger", "blocked cameraFresh=\(cameraIsFresh(at: Date()))", at: Date())
+      return
+    }
+    triggerHeld = true
+    if allowed.fire {fireOnce()}
+    diagnostics.record("trigger", allowed.fire ? "pressed" : "pressed during cooldown", at: Date())
     triggerTask = Task { [weak self] in
       while !Task.isCancelled {
         do {try await Task.sleep(for: .milliseconds(25))} catch {return}
         guard let self, self.triggerHeld else {return}
+        if self.holdingThroughClockSync {continue}
         if !self.worldReady || self.snapshot?.phase != .running || (self.localPlayer?.health ?? 0) <= 0 || (self.localPlayer?.ammo ?? 0) <= 0 {
           self.setTriggerHeld(false); return
         }
@@ -397,10 +431,16 @@ final class RealtimeArenaController: ObservableObject {
     recordStageTransition(at: date)
     commands.tick(at: date); actionFeedback = commands.notice
     refreshAssociation(at: date)
+    if sceneActive, stage != .finished, date.timeIntervalSince(lastTrackingSample) >= 2 {
+      lastTrackingSample = date
+      let camera = cameraIsFresh(at: date) ? "fresh" : targetingSnapshot.cameraRay == nil ? "unavailable" : "late"
+      diagnostics.record("tracking",
+        "camera=\(camera) body=\(targetingSnapshot.bodyDetected) sighting=\(associatedBody != nil) clock=\(combat.clockReady)", at: date)
+    }
+    guard sceneActive, combat.canSubmitSpatialInput, let matchTimeMs,
+      let ray = targetingSnapshot.cameraRay,
+      submitPose(for: ray, at: date, time: matchTimeMs) != nil else {return}
     autoBeginIfReady()
-    guard sceneActive, combat.canSubmitSpatialInput, let matchTimeMs else {return}
-    guard let ray = targetingSnapshot.cameraRay else {return}
-    _ = submitPose(for: ray, at: date, time: matchTimeMs)
   }
 
   /// Fire and the periodic pump share one sequence. A new ray must carry
@@ -420,10 +460,12 @@ final class RealtimeArenaController: ObservableObject {
       let association = RealtimeAssociationPolicy.associateSighting(skeleton: skeleton,
         observationConfidence: targetingSnapshot.confidence, players: snapshot.players,
         localPlayerID: session.playerId, now: date) {
-      associatedBody = .init(association: association, skeleton: skeleton)
+      lastSighting = date
+      let current = RealtimeAssociatedBody(association: association, skeleton: skeleton)
+      if current != associatedBody {associatedBody = current}
       return
     }
-    associatedBody = nil
+    if associatedBody != nil {associatedBody = nil}
   }
   private func receiveEvents(_ values: [CombatWire.ServerEvent]) {
     var hits: [RealtimeHitFeedback] = []
@@ -461,6 +503,7 @@ final class RealtimeArenaController: ObservableObject {
   private func recordStageTransition(at date: Date = Date()) {
     let next = stage
     guard next != lastDiagnosticStage else {return}
+    if next == .running {lastSighting = date}
     let previous = lastDiagnosticStage.map {String(describing: $0)} ?? "initial"
     diagnostics.record("stage", "\(previous) -> \(String(describing: next))", at: date)
     lastDiagnosticStage = next

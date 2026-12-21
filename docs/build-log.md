@@ -1,5 +1,15 @@
 # Build log
 
+## Quick Duel input and camera motion — 2026-12-21
+
+A two-player production round after build 105 reached play and recorded no accepted shots. Its saved state cannot distinguish a missed touch, a failed sighting or a rejected input. Integration owns Home, the realtime controls and their tests, and this log. Targeting handed off the body geometry, session and geometry tests. No backend or rules changes.
+
+The host submits a current frame before automatic start. Fire and reload use the latest local camera timestamp. A native iOS control delivers touch-down directly and keeps an existing hold across cooldown and brief clock recovery on a connected socket. No shots are sent while timing is invalid. Release, cancellation, scene changes and disconnects end the hold. Incomplete ARKit anchors can fall back to Vision. Consecutive Vision measurements account for the rotation between camera frames, with the same freshness, confidence and single-person requirements. Home offers the previous match’s bounded event file through the system share sheet.
+
+All 83 focused Swift tests passed. In a first longer live test, a timing interruption ended held fire after one accepted hit. After the recovery change, two native Swift clients on a Mac joined the live service with synthetic camera rays and upper body measurements at alternating yaw angles. They started without a target, acquired the opponent, tapped to bring health from 100 to 66, reloaded from 7 to 8, and got no damage or ammo loss with the opponent out of view. Reacquisition, five consecutive held-fire eliminations and respawns, background pause, reconnection with score intact and another damaging tap passed.
+
+The tap, cooldown and clock recovery tests also passed on an iPhone 17 simulator running iOS 26.5. Simulated input does not verify physical phone cameras, radio latency, touch ergonomics or haptics. Two-iPhone evidence is still outstanding. The server continues to reject poses older than 100 ms at receipt.
+
 ## Quick Duel server arrival timing — 2026-12-20
 
 Integration owns the combat simulation, Worker cadence and room, related tests and this log. Guarded release of `8c0df78` passed health, ticket, authenticated socket and projection verification. The live replay showed intermittent stale camera updates, including a missed reload and shot. A 50 ms tick can charge nearly half the 100 ms freshness budget after the socket already received the command.

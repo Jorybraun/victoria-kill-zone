@@ -9,7 +9,7 @@ final class RealtimeCommandStateTests: XCTestCase {
     var state = RealtimeCommandState()
     for id in ["a", "b", "c"] { state.queued(.fire, id: id) }
     state.resolve(id: "a", accepted: false, reason: "noSighting", at: now)
-    XCTAssertEqual(state.notice, "No target in view.")
+    XCTAssertEqual(state.notice, "Shot blocked. Fire when the crosshair turns green.")
     state.resolve(id: "c", accepted: true, reason: nil, at: now)
     state.resolve(id: "b", accepted: false, reason: "noSighting", at: now)
     XCTAssertNil(state.notice)
@@ -32,7 +32,7 @@ final class RealtimeCommandStateTests: XCTestCase {
     XCTAssertTrue(commands.contains(.start))
     commands.resolve(id: "begin", accepted: false, reason: "notReady", at: now)
     XCTAssertFalse(commands.contains(.start))
-    XCTAssertEqual(commands.notice, "Keep every player and their phone visible, then try Begin match again.")
+    XCTAssertEqual(commands.notice, "Keep the game open on both phones. The host will retry automatically.")
     commands.tick(at: now.addingTimeInterval(3.9)); XCTAssertNotNil(commands.notice)
     commands.tick(at: now.addingTimeInterval(4)); XCTAssertNil(commands.notice)
   }

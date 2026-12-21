@@ -80,6 +80,35 @@ final class BodyTargetingGeometryTests: XCTestCase {
     )
   }
 
+  func testIncompleteARAnchorFallsThroughToVisionUntilItHasMeasuredBodyGeometry() {
+    let root = TargetingVector3(x: 0, y: 0, z: -2)
+    var points = ["root": root]
+    func observation() -> TargetingObservation? {
+      BodyTargetingGeometry.observation(joints: points, isTracked: true, ray: ray(y: 0),
+        project: { _ in nil }, capturedAt: capturedAt)
+    }
+
+    XCTAssertNil(observation())
+    points["spine_7_joint"] = .init(x: 0, y: 0.5, z: -2)
+    points["left_arm_joint"] = .init(x: -0.2, y: 0.6, z: -2)
+    points["left_forearm_joint"] = .init(x: -0.3, y: 0.4, z: -2)
+    XCTAssertNil(observation(), "A usable limb alone must not suppress Vision")
+    points["neck_1_joint"] = root
+    points["right_arm_joint"] = .init(x: -0.18, y: 0.6, z: -2)
+    points["head"] = .init(x: .nan, y: 1, z: -2)
+    XCTAssertNil(observation(), "Degenerate segments and an invalid head cannot grant precedence")
+
+    points["head"] = nil
+    points["neck_1_joint"] = nil
+    points["right_arm_joint"] = .init(x: 0.2, y: 0.6, z: -2)
+    XCTAssertNotNil(observation())
+    points = ["root": root, "neck_1_joint": .init(x: 0, y: 0.6, z: -2)]
+    XCTAssertNotNil(observation())
+    XCTAssertNil(observation()?.skeleton?.position(of: "head"))
+    points = ["root": root, "head": .init(x: 0, y: 1, z: -2)]
+    XCTAssertNotNil(observation())
+  }
+
   func testVisionInvertsRearCameraRotationBeforeApplyingIntrinsics() {
     let oriented: [(VisionSightingProjection.Orientation, Double, Double, Double)] = [
       (.landscapeRight, 0.25, 0.8, 2), (.landscapeLeft, 0.75, 0.2, 2),
@@ -140,13 +169,52 @@ final class BodyTargetingGeometryTests: XCTestCase {
     func without(_ key: String) -> TargetingPose2D {
       .init(joints: pose.joints.filter { $0.key != key }, bones: pose.bones, imageAspect: pose.imageAspect)
     }
-    XCTAssertNil(camera.agreement(between: without("nose"), and: without("neck")))
-    XCTAssertNil(camera.agreement(between: without("leftShoulder"), and: pose))
+    XCTAssertNil(camera.agreement(between: without("nose"), and: without("neck"), previousProjection: camera))
+    XCTAssertNil(camera.agreement(between: without("leftShoulder"), and: pose, previousProjection: camera))
     var swapped = pose.joints
     swapped["rightShoulder"] = pose.joints["leftShoulder"]
     swapped["leftShoulder"] = pose.joints["rightShoulder"]
-    XCTAssertEqual(camera.agreement(between: pose, and:
-      .init(joints: swapped, bones: pose.bones, imageAspect: pose.imageAspect))?.confidence, 0)
+    let reversed = TargetingPose2D(joints: swapped, bones: pose.bones, imageAspect: pose.imageAspect)
+    XCTAssertEqual(camera.agreement(between: pose, and: reversed, previousProjection: camera)?.confidence, 0)
+  }
+
+  func testVisionCompensatesForCameraPanButRejectsRealSubjectMovement() {
+    var machine = TargetingStateMachine(now: capturedAt)
+    machine.sessionStarted(at: capturedAt)
+    func observe(_ time: Double, _ pose: TargetingPose2D, _ camera: VisionSightingProjection) {
+      let now = capturedAt.addingTimeInterval(time)
+      machine.ingestVision(.init(capturedAt: now, bodyConfidence: 0.67, torsoConfidence: nil,
+        bodyBounds: .init(minX: 0.3, minY: 0.4, width: 0.4, height: 0.2), torsoBounds: nil,
+        pose2D: pose), projection: camera, evaluatedAt: now)
+    }
+    let initial = projection(.landscapeRight)
+    let yaw = 0.09
+    let transform = simd_float4x4(simd_quatf(angle: Float(yaw), axis: SIMD3(0, 1, 0)))
+    let panned = projection(.landscapeRight, transform: transform)
+    let pose = upperBody()
+    // A fixed subject seen after yawing the camera. This fixture has fx = fy
+    // equal to the image height and a centered principal point.
+    let points = pose.joints.mapValues { point -> NormalizedTargetingPoint in
+      let u = 2 * (point.x - 0.5)
+      let depth = cos(yaw) - sin(yaw) * u
+      return .init(x: 0.5 + (cos(yaw) * u + sin(yaw)) / (2 * depth),
+        y: 0.5 + (point.y - 0.5) / depth, confidence: point.confidence)
+    }
+    let shifted = TargetingPose2D(joints: points, bones: pose.bones, imageAspect: pose.imageAspect)
+
+    observe(0, pose, initial)
+    XCTAssertNil(machine.snapshot.skeleton)
+    observe(0.06, shifted, panned)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    XCTAssertEqual(machine.snapshot.confidence, 1, accuracy: 1e-5)
+    observe(0.12, pose, initial)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    observe(0.18, pose, panned)
+    XCTAssertNil(machine.snapshot.skeleton, "A subject following the pan moved in world space")
+    observe(0.24, pose, panned)
+    XCTAssertNotNil(machine.snapshot.skeleton)
+    observe(0.30, pose, projection(.landscapeLeft, transform: transform))
+    XCTAssertNil(machine.snapshot.skeleton, "An interface rotation starts a new observation pair")
   }
 
   func testStableNeckPreservesShouldersWithoutProjectingAnUnsteadyHead() throws {

@@ -71,7 +71,7 @@ enum RealtimeArenaPresentation {
       case .connecting: "Connecting to match"
       case .awaitingMembers: "Waiting for opponent"
       case .running: "Live match"
-      case .paused: clockReady ? "Camera paused" : "Stabilizing connection"
+      case .paused: clockReady ? "Match paused" : "Stabilizing connection"
       case .reconnecting: "Reconnecting"
       case .respawning: "Eliminated"
       case .finished: "Match complete"
@@ -88,9 +88,9 @@ enum RealtimeArenaPresentation {
           return "Rechecking match timing. Controls return automatically when the connection is stable."
         }
         if roundHasStarted {
-          return "Keep your opponent in view. The match resumes automatically when camera tracking recovers."
+          return "Keep the game open on both phones. Play resumes when both reconnect."
         }
-        return "Point your camera at your opponent. The host can start once both players are ready."
+        return "Keep the game open on both phones. Play starts automatically when both cameras are ready."
       case .running:
         return ""
       case .reconnecting:

@@ -19,6 +19,8 @@ enum RealtimeArenaStage: Equatable {
 
 struct RealtimeActionEligibility: Equatable {
   var fire = false
+  /// A touch may span a cooldown. Only a fresh, eligible frame can fire.
+  var canHoldFire = false
   var reload = false
   var shield = false
   var slowField = false
@@ -45,7 +47,8 @@ struct RealtimeActionEligibility: Equatable {
     let reloading = (player.reloadEndsAtMs ?? 0) > now
     let lastFire = max(player.lastFireAtMs ?? -.infinity, localFireAtMs ?? -.infinity)
     let cooldown = now - lastFire < snapshot.rules.weapon.cooldownMs
-    return Self(fire: !shielding && !reloading && !cooldown && player.ammo > 0,
+    let armed = !shielding && !reloading && player.ammo > 0
+    return Self(fire: armed && !cooldown, canHoldFire: armed,
       reload: !shielding && !reloading && player.ammo < snapshot.rules.weapon.magazine,
       shield: shielding || (!reloading && player.shield.cooldownUntilMs <= now),
       slowField: false,
