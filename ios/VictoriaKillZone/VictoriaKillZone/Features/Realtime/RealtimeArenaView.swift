@@ -25,7 +25,7 @@ struct RealtimeArenaView: View {
   var body: some View {
     ZStack {
       camera.ignoresSafeArea()
-      if controller.stage == .running || controller.holdingThroughClockSync {
+      if controller.stage == .running || controller.resyncingInPlay {
         sidearm
         reticle.allowsHitTesting(false)
       }
@@ -121,7 +121,7 @@ struct RealtimeArenaView: View {
     VStack(spacing: 8) {
       if controller.stage != .finished {telemetry}
       Spacer(minLength: 12)
-      if controller.stage == .running || controller.holdingThroughClockSync {
+      if controller.stage == .running || controller.resyncingInPlay {
         actionFeedback
         combatControls
       } else {
@@ -139,7 +139,7 @@ struct RealtimeArenaView: View {
   }
 
   @ViewBuilder private var actionFeedback: some View {
-    if let feedback = controller.holdingThroughClockSync ? "Synchronizing match…" : controller.actionFeedback ?? controller.aimHint {
+    if let feedback = controller.resyncingInPlay ? "Synchronizing match…" : controller.actionFeedback ?? controller.aimHint {
       Label(feedback, systemImage: "info.circle.fill")
         .font(.caption.weight(.semibold)).foregroundStyle(VKZPalette.pending)
         .fixedSize(horizontal: false, vertical: true)
@@ -275,7 +275,7 @@ struct RealtimeArenaView: View {
         Circle().stroke(.white.opacity(0.9), lineWidth: 1.5)
         Image(systemName: "scope").font(.title2).accessibilityHidden(true)
         #if os(iOS)
-        RealtimeFireControl(controller: controller, enabled: !menuPresented)
+        RealtimeFireControl(controller: controller, enabled: !menuPresented && (!controller.resyncingInPlay || controller.triggerHeld))
           .frame(width: 78, height: 78)
         #else
         Button(action: controller.fireOnce) {Circle().fill(.clear).contentShape(Circle())}
@@ -428,12 +428,18 @@ struct RealtimeArenaView: View {
   private var guidance: String {
     if let issue = controller.connectionIssue {return issue}
     if let message = controller.message {return message}
+    if controller.waitingForCamera {return "Allow camera access and point the rear camera at a well-lit area."}
+    if controller.combat.timingDelayed {
+      return "The game is connected, but timing is unstable. Try stronger Wi-Fi or mobile data. Play resumes automatically."
+    }
     return RealtimeArenaPresentation.Sighting.guidance(stage: controller.stage,
       clockReady: controller.combat.clockReady,
       roundHasStarted: controller.snapshot?.roundStartedAtMs != nil)
   }
   private var stageTitle: String {
     if controller.connectionIssue != nil {return "Connection needs attention"}
+    if controller.waitingForCamera {return "Starting camera"}
+    if controller.combat.timingDelayed {return "Waiting for stable timing"}
     if controller.stage == .paused && !controller.combat.clockReady {return "Synchronizing match"}
     return RealtimeArenaPresentation.Sighting.title(stage: controller.stage,
       clockReady: controller.combat.clockReady)

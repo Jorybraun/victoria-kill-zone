@@ -46,14 +46,29 @@ final class RealtimeArenaTests: XCTestCase {
       }
     }
     XCTAssertEqual(actions.first, "pose")
+    XCTAssertLessThanOrEqual(actions.filter {$0 == "pose"}.count, 2, "Idle poses cannot queue ahead of shots")
     XCTAssertEqual(actions.filter {$0 == "start"}.count, 1)
     XCTAssertEqual(actions.filter {$0 == "fire"}.count, 1)
     await camera.setLatency(0.15)
     try await waitFor {controller.targetingSnapshot.cameraRay.map {Date().timeIntervalSince($0.capturedAt) >= 0.14} == true}
     XCTAssertFalse(controller.eligibility.fire)
     controller.setTriggerHeld(true)
+    XCTAssertTrue(controller.triggerHeld)
+    XCTAssertEqual(controller.localShotSequence, 1)
+    controller.setTriggerHeld(false)
+    await camera.setLatency(0.03)
+    try await waitFor {controller.eligibility.fire}
     XCTAssertFalse(controller.triggerHeld)
     XCTAssertEqual(controller.localShotSequence, 1)
+    await camera.setLatency(0.15)
+    try await waitFor {controller.targetingSnapshot.cameraRay.map {Date().timeIntervalSince($0.capturedAt) >= 0.14} == true}
+    controller.setTriggerHeld(true)
+    try await Task.sleep(for: .milliseconds(60))
+    XCTAssertEqual(controller.localShotSequence, 1, "Stale frames cannot fire")
+    await camera.setLatency(0.03)
+    try await waitFor {controller.localShotSequence >= 2}
+    controller.setTriggerHeld(false)
+    XCTAssertEqual(controller.localShotSequence, 2)
   }
 
   @MainActor

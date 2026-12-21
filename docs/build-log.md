@@ -1,5 +1,15 @@
 # Build log
 
+## Quick Duel connection recovery — 2026-12-21
+
+Integration owns iOS realtime timing, controls, messages, matching tests and this log. A report of repeated connection attempts and missing gun input arrived after build 107. The installed builds and the devices' logs were unavailable. Regressions against the released code reproduced a steady 90 ms connection never becoming playable, a delayed reply invalidating a good clock, and live slow sockets closing during recovery.
+
+Measurement starts at the authenticated baseline. Quick Duel requires consistent timing samples before using the higher latency range, with up to 60 ms measured uncertainty after five replies. A short delay in the authority's tick no longer refreshes or replaces an established estimate. A live clock can resynchronize without discarding the socket. Silent startup and lost connections still time out. Camera startup, late position, missing sighting and unstable timing have separate guidance.
+
+The iOS client no longer queues idle position updates during a live sighting round. Startup and active shields keep periodic updates. Fire, reload and shield use the current camera sample. Holding through a brief frame gap waits up to 250 ms for a fresh sample. Release cancels the wait. The server still enforces the original 100 ms position limit, body association, cooldown and damage rules.
+
+Two native Mac clients with simulated camera motion played against the live service. At 52 ms median round trip, a tap reduced health to 66, reload refilled the magazine, and an out-of-view attempt received noSighting. Five eliminations and respawns, deliberate background pause, score recovery and a damaging tap after reconnect passed. A separate held-fire trial with 20 ms added in each direction (86 ms median) also completed five cycles and the reconnect test. Each client recorded only the deliberate pause in both runs. Two delayed position samples were rejected in the latter run. In an earlier delayed trial a single tap was rejected on an expired position. High latency can still cost an individual shot. No physical iPhone evidence was collected.
+
 ## Quick Duel input and camera motion — 2026-12-21
 
 A two-player production round after build 105 reached play and recorded no accepted shots. Its saved state cannot distinguish a missed touch, a failed sighting or a rejected input. Integration owns Home, the realtime controls and their tests, and this log. Targeting handed off the body geometry, session and geometry tests. No backend or rules changes.

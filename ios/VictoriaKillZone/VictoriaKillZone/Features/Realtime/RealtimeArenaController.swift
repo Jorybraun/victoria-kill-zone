@@ -97,9 +97,13 @@ final class RealtimeArenaController: ObservableObject {
   var worldReady: Bool {sceneActive && connection == .connected && combat.clockReady}
   /// Keep UIKit's active touch alive during clock recovery on the same
   /// socket. Actual fire always requires a synchronized clock and fresh pose.
-  var holdingThroughClockSync: Bool {
-    triggerHeld && stage == .paused && sceneActive && connection == .connected
+  var holdingThroughClockSync: Bool {triggerHeld && resyncingInPlay}
+  var resyncingInPlay: Bool {
+    stage == .paused && sceneActive && connection == .connected && !combat.timingDelayed
       && !combat.clockReady && snapshot?.phase == .running && (localPlayer?.health ?? 0) > 0
+  }
+  var waitingForCamera: Bool {
+    stage == .connecting && (!cameraReady || firstFramePending || combat.connectionSuspended)
   }
   var aimHint: String? {
     guard stage == .running, associatedBody == nil, now.timeIntervalSince(lastSighting) >= 1 else {return nil}
@@ -113,12 +117,16 @@ final class RealtimeArenaController: ObservableObject {
   }
   var eligibility: RealtimeActionEligibility {
     guard finalMatch == nil else {return .init(reason: "Match complete")}
-    // Actions send the current camera ray synchronously. The previous 20 Hz
+    // Actions send the current camera ray synchronously. The previous
     // upload may already be stale when a newer, usable camera frame arrives.
-    let fresh = cameraIsFresh(at: Date())
+    let date = Date()
+    let fresh = cameraIsFresh(at: date)
+    let recent = targetingSnapshot.cameraRay.map {
+      (0...0.25).contains(date.timeIntervalSince($0.capturedAt))
+    } ?? false
     var result = RealtimeActionEligibility.evaluate(snapshot: snapshot, localPlayerID: session.playerId, clockReady: combat.clockReady,
       sceneActive: sceneActive, canSubmit: combat.canSubmitSpatialInput, poseFresh: fresh,
-      localFireAtMs: lastLocalFireAtMs, matchTimeMs: matchTimeMs)
+      localFireAtMs: lastLocalFireAtMs, matchTimeMs: matchTimeMs, canWaitForFrame: recent)
     if commands.contains(.reload) || commands.contains(.shield) {
       result.fire = false; result.canHoldFire = false; result.reload = false; result.shield = false; result.reason = "Confirming action"
     }
@@ -365,13 +373,21 @@ final class RealtimeArenaController: ObservableObject {
       diagnostics.record("trigger", "blocked cameraFresh=\(cameraIsFresh(at: Date()))", at: Date())
       return
     }
+    let frameDeadline = !allowed.fire && !cameraIsFresh(at: Date()) ? Date().addingTimeInterval(0.25) : nil
+    let waiting = frameDeadline == nil ? "pressed during cooldown" : "waiting for frame"
     triggerHeld = true
     if allowed.fire {fireOnce()}
-    diagnostics.record("trigger", allowed.fire ? "pressed" : "pressed during cooldown", at: Date())
+    diagnostics.record("trigger", allowed.fire ? "pressed" : waiting, at: Date())
     triggerTask = Task { [weak self] in
+      var waitingForFrame = frameDeadline != nil
       while !Task.isCancelled {
         do {try await Task.sleep(for: .milliseconds(25))} catch {return}
         guard let self, self.triggerHeld else {return}
+        if waitingForFrame, let frameDeadline {
+          if Date() > frameDeadline {self.setTriggerHeld(false); return}
+          if !self.cameraIsFresh(at: Date()) {continue}
+          waitingForFrame = false
+        }
         if self.holdingThroughClockSync {continue}
         if !self.worldReady || self.snapshot?.phase != .running || (self.localPlayer?.health ?? 0) <= 0 || (self.localPlayer?.ammo ?? 0) <= 0 {
           self.setTriggerHeld(false); return
@@ -434,16 +450,22 @@ final class RealtimeArenaController: ObservableObject {
     if sceneActive, stage != .finished, date.timeIntervalSince(lastTrackingSample) >= 2 {
       lastTrackingSample = date
       let camera = cameraIsFresh(at: date) ? "fresh" : targetingSnapshot.cameraRay == nil ? "unavailable" : "late"
+      let uncertainty = combat.clockUncertaintyMs
+      let timing = uncertainty.isFinite ? String(Int(min(uncertainty, 9999))) : "pending"
       diagnostics.record("tracking",
-        "camera=\(camera) body=\(targetingSnapshot.bodyDetected) sighting=\(associatedBody != nil) clock=\(combat.clockReady)", at: date)
+        "camera=\(camera) body=\(targetingSnapshot.bodyDetected) sighting=\(associatedBody != nil) clock=\(combat.clockReady) uncertaintyMs=\(timing)", at: date)
     }
+    // A sighting duel has no shared pose stream. The server uses each
+    // action's own camera sample. Avoid queuing idle pose traffic in front
+    // of shots. Keep updates for startup and an active shield.
     guard sceneActive, combat.canSubmitSpatialInput, let matchTimeMs,
+      snapshot?.roundStartedAtMs == nil || (localPlayer?.shield.activeUntilMs ?? 0) > matchTimeMs,
       let ray = targetingSnapshot.cameraRay,
       submitPose(for: ray, at: date, time: matchTimeMs) != nil else {return}
     autoBeginIfReady()
   }
 
-  /// Fire and the periodic pump share one sequence. A new ray must carry
+  /// Actions and the periodic pump share one sequence. A new ray must carry
   /// its own capture time and orientation before the server sees that shot.
   private func submitPose(for ray: TargetingCameraRay, at date: Date, time: Double) -> CombatWire.Pose? {
     guard RealtimeAssociationPolicy.fresh(ray.capturedAt, at: date) else {return nil}

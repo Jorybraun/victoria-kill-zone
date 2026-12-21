@@ -4,6 +4,78 @@ import XCTest
 
 @MainActor
 final class RealtimeCombatSessionTests: XCTestCase {
+  func testBootstrapWaitsForAdmissionAndTimesOutASilentSocket() async throws {
+    let socket = Self.scanningSocket(), time = ControlledCombatTime()
+    socket.sendsBaseline = false
+    let game = RealtimeCombatSession(gameClient: TicketOnlyClient(), makeTransport: {socket}, localNow: {time.read()})
+    defer {game.stop()}
+    game.start(session: Self.playerSession())
+    try await until {socket.connectCount == 1}
+    time.advance(by: 700)
+    try await Task.sleep(for: .milliseconds(140))
+    XCTAssertEqual(socket.pingCount, 0)
+    XCTAssertFalse(game.canSubmitSpatialInput)
+    time.advance(by: 7500)
+    try await until {socket.closeCount > 0}
+    XCTAssertEqual(socket.pingCount, 0)
+  }
+
+  func testQuickDuelStartsWithSteadyNinetyMillisecondRoundTrip() async throws {
+    let socket = Self.scanningSocket(), time = ControlledCombatTime()
+    socket.onPing = { sent in
+      time.advance(by: 90)
+      return sent + 45
+    }
+    let game = RealtimeCombatSession(gameClient: TicketOnlyClient(), makeTransport: {socket}, localNow: {time.read()})
+    defer {game.stop()}
+    game.start(session: Self.playerSession())
+    try await until {game.canSubmitSpatialInput}
+    XCTAssertGreaterThanOrEqual(socket.pingCount, 5)
+    XCTAssertEqual(game.clockUncertaintyMs, 45)
+    XCTAssertNotNil(game.submit(.start))
+    XCTAssertEqual(socket.connectCount, 1)
+  }
+
+  func testSlowLivePongsKeepSocketButBlockActionsUntilClockSettles() async throws {
+    let socket = Self.scanningSocket(), time = ControlledCombatTime()
+    socket.onPing = { $0 }
+    let game = RealtimeCombatSession(gameClient: TicketOnlyClient(), makeTransport: {socket}, localNow: {time.read()})
+    defer {game.stop()}
+    game.start(session: Self.playerSession())
+    try await until {game.clockReady}
+    try await drainClockReplies(socket, game: game, context: "slow link")
+    time.advance(by: 3100)
+    try await until {!game.clockReady}
+    socket.onPing = { sent in
+      time.advance(by: 180)
+      return sent + 90
+    }
+    socket.automaticallyRepliesToPings = true
+    for _ in 0..<6 {
+      let count = socket.pingCount
+      time.advance(by: 750)
+      try await until {socket.pingCount > count || socket.closeCount > 0}
+      // Sending a ping does not mean its queued response has reached the
+      // replica. Do not advance the test clock by another 750 ms mid-reply.
+      if socket.closeCount == 0 {
+        try await waitForInboundBarrier(socket, game: game, context: "slow link")
+      }
+      XCTAssertEqual(socket.closeCount, 0)
+      if socket.closeCount != 0 {return}
+      XCTAssertNil(game.submit(.reload))
+    }
+    XCTAssertEqual(game.state, .connected)
+    XCTAssertTrue(game.timingDelayed)
+    socket.onPing = { sent in
+      time.advance(by: 90)
+      return sent + 45
+    }
+    try await until(timeout: 4) {game.canSubmitSpatialInput}
+    XCTAssertFalse(game.timingDelayed)
+    XCTAssertNotNil(game.submit(.reload))
+    XCTAssertEqual(socket.connectCount, 1)
+  }
+
   func testSightingRoundCanStartOnAStableSixtyMillisecondConnection() async throws {
     let socket = ScriptedCombatSocket()
     let time = ControlledCombatTime()
@@ -312,12 +384,16 @@ final class RealtimeCombatSessionTests: XCTestCase {
 
   private func drainClockReplies(_ socket: ScriptedCombatSocket, game: RealtimeCombatSession, context: String) async throws {
     socket.automaticallyRepliesToPings = false
+    try await waitForInboundBarrier(socket, game: game, context: context)
+    XCTAssertTrue(game.clockReady, context)
+  }
+
+  private func waitForInboundBarrier(_ socket: ScriptedCombatSocket, game: RealtimeCombatSession, context: String) async throws {
     let revision = game.snapshotRevision
-    // The stream is FIFO. Observing this baseline proves every pong already
-    // yielded by bootstrap has been consumed before the fake clock advances.
+    // The stream is FIFO. Observing this baseline proves that all earlier
+    // replies were consumed before the fake clock advances.
     socket.output?.yield(.snapshot(socket.initialSnapshot, eventSequence: 0, clientSequence: 0, release: nil))
     try await until(context: "\(context): queued pong receive barrier") {game.snapshotRevision > revision}
-    XCTAssertTrue(game.clockReady, context)
   }
 
   func testPermanentTicketFailureStopsAutomaticRetryAndExplicitRetryRefreshesAccess() async throws {
@@ -588,13 +664,14 @@ private final class ScriptedCombatSocket: CombatSocketConnecting {
   var pingCount = 0
   var onPing: ((Double) -> Double)?
   var automaticallyRepliesToPings = true
+  var sendsBaseline = true
   var connectError: Error?
   func connect(ticket: CombatAccessTicket) throws -> AsyncThrowingStream<CombatWire.ServerMessage,Error> {
     connectCount += 1
     if let connectError {throw connectError}
     let pair=AsyncThrowingStream<CombatWire.ServerMessage,Error>.makeStream()
     output=pair.continuation
-    output?.yield(.snapshot(initialSnapshot,eventSequence:0,clientSequence:0,release:nil))
+    if sendsBaseline {output?.yield(.snapshot(initialSnapshot,eventSequence:0,clientSequence:0,release:nil))}
     return pair.stream
   }
   func send(_ message: CombatWire.ClientMessage) async throws {
