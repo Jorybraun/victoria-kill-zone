@@ -25,7 +25,7 @@ struct RealtimeArenaView: View {
   var body: some View {
     ZStack {
       camera.ignoresSafeArea()
-      if controller.stage == .running {
+      if controller.stage == .running || controller.holdingThroughClockSync {
         sidearm
         reticle.allowsHitTesting(false)
       }
@@ -56,6 +56,7 @@ struct RealtimeArenaView: View {
     }
     .onChange(of: menuPresented) {_, _ in controller.setTriggerHeld(false)}
     .onChange(of: controller.stage) {_, stage in
+      if stage != .running && !controller.holdingThroughClockSync {controller.setTriggerHeld(false)}
       if stage == .finished {
         menuPresented = false
         clearPresentation()
@@ -64,7 +65,7 @@ struct RealtimeArenaView: View {
     .task {controller.setSceneActive(scenePhase != .background); await controller.start()}
     .onChange(of: scenePhase) {_, phase in
       controller.setSceneActive(phase != .background)
-      if phase != .active {clearPresentation()}
+      if phase != .active {controller.setTriggerHeld(false); clearPresentation()}
     }
     .onDisappear {
       controller.setSceneActive(false); clearPresentation()
@@ -120,7 +121,7 @@ struct RealtimeArenaView: View {
     VStack(spacing: 8) {
       if controller.stage != .finished {telemetry}
       Spacer(minLength: 12)
-      if controller.stage == .running {
+      if controller.stage == .running || controller.holdingThroughClockSync {
         actionFeedback
         combatControls
       } else {
@@ -138,7 +139,7 @@ struct RealtimeArenaView: View {
   }
 
   @ViewBuilder private var actionFeedback: some View {
-    if let feedback = controller.actionFeedback {
+    if let feedback = controller.holdingThroughClockSync ? "Synchronizing match…" : controller.actionFeedback ?? controller.aimHint {
       Label(feedback, systemImage: "info.circle.fill")
         .font(.caption.weight(.semibold)).foregroundStyle(VKZPalette.pending)
         .fixedSize(horizontal: false, vertical: true)
@@ -230,9 +231,9 @@ struct RealtimeArenaView: View {
 
   private var reticle: some View {
     ZStack {
-      Circle().fill(controller.associatedBody == nil ? Color.white : .mint).frame(width: 4, height: 4)
+      Circle().fill(controller.associatedBody == nil ? Color.white : .mint).frame(width: 6, height: 6)
       ForEach(0..<4) { index in
-        Capsule().fill(.white).frame(width: 1.5, height: 6)
+        Capsule().fill(controller.associatedBody == nil ? Color.white : .mint).frame(width: 2, height: 7)
           .offset(y: controller.now < hitUntil ? -12 : -8)
           .rotationEffect(.degrees(Double(index * 90 + (controller.now < hitUntil ? 45 : 0))))
       }
@@ -269,19 +270,20 @@ struct RealtimeArenaView: View {
         Text(status).font(.caption.bold()).padding(7).background(.black.opacity(0.6), in: Capsule())
       }
       Spacer(minLength: 0)
-      Button {} label: {
-        ZStack {
-          Circle().stroke(.white.opacity(0.9), lineWidth: 1.5)
-          Image(systemName: "scope").font(.title2)
-        }
-        .frame(width: 78, height: 78).contentShape(Circle())
+      ZStack {
+        Circle().fill(.black.opacity(controller.triggerHeld ? 0.6 : 0.24))
+        Circle().stroke(.white.opacity(0.9), lineWidth: 1.5)
+        Image(systemName: "scope").font(.title2).accessibilityHidden(true)
+        #if os(iOS)
+        RealtimeFireControl(controller: controller, enabled: !menuPresented)
+          .frame(width: 78, height: 78)
+        #else
+        Button(action: controller.fireOnce) {Circle().fill(.clear).contentShape(Circle())}
+          .buttonStyle(.plain).disabled(menuPresented || !eligibility.fire).accessibilityLabel("Fire weapon")
+        #endif
       }
-      .buttonStyle(RealtimeHoldFireStyle(enabled: eligibility.fire || controller.triggerHeld, onPressChanged: {held in
-        controller.setTriggerHeld(held && !menuPresented)
-      }))
-      .disabled(menuPresented || (!eligibility.fire && !controller.triggerHeld))
-      .accessibilityLabel("Fire weapon").accessibilityHint("Double tap to fire once. Hold with direct touch for rapid fire.")
-      .accessibilityAction {if !menuPresented {controller.fireOnce()}}
+      .frame(width: 78, height: 78)
+      .opacity(eligibility.canHoldFire || controller.triggerHeld ? 1 : 0.55)
       meter(value: ammo, maximum: capacity, segments: capacity, label: "Ammunition", low: ammo <= 2)
     }
     .padding(.bottom, 10)
@@ -456,17 +458,55 @@ struct RealtimeArenaView: View {
   private func leave() {controller.setTriggerHeld(false); clearPresentation(); onLeave()}
 }
 
-private struct RealtimeHoldFireStyle: ButtonStyle {
+#if os(iOS)
+/// Deliver both edges even if a short tap begins and ends in one render frame.
+/// Only touch-down fires. Releasing a hold must never queue an extra shot.
+struct RealtimeFireControl: UIViewRepresentable {
+  let controller: RealtimeArenaController
   let enabled: Bool
-  let onPressChanged: (Bool) -> Void
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .foregroundStyle(.white)
-      .background(.black.opacity(configuration.isPressed ? 0.6 : 0.24), in: Circle())
-      .opacity(enabled ? 1 : 0.55)
-      .onChange(of: configuration.isPressed) {_, pressed in onPressChanged(pressed)}
+
+  final class Trigger: UIControl {
+    weak var controller: RealtimeArenaController?
+
+    @objc func press() {
+      guard isEnabled else {return}
+      controller?.setTriggerHeld(true)
+    }
+
+    @objc func releaseTrigger() {controller?.setTriggerHeld(false)}
+
+    override func accessibilityActivate() -> Bool {
+      guard isEnabled, let controller, controller.eligibility.fire else {return false}
+      controller.fireOnce()
+      return true
+    }
+  }
+
+  func makeUIView(context: Context) -> Trigger {
+    makeTrigger()
+  }
+
+  func makeTrigger() -> Trigger {
+    let button = Trigger()
+    button.controller = controller
+    button.isEnabled = enabled
+    button.isAccessibilityElement = true
+    button.accessibilityLabel = "Fire weapon"
+    button.accessibilityHint = "Double tap to fire once. Hold with direct touch for rapid fire."
+    button.accessibilityTraits = .button
+    button.addTarget(button, action: #selector(Trigger.press), for: .touchDown)
+    button.addTarget(button, action: #selector(Trigger.releaseTrigger),
+      for: [.touchUpInside, .touchUpOutside, .touchDragExit, .touchCancel])
+    return button
+  }
+
+  func updateUIView(_ button: Trigger, context: Context) {
+    button.controller = controller
+    button.isEnabled = enabled
+    button.accessibilityTraits = enabled && controller.eligibility.fire ? .button : [.button, .notEnabled]
   }
 }
+#endif
 
 private struct RealtimeRosterStrip: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize

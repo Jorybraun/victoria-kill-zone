@@ -102,7 +102,10 @@ final class RealtimeArenaPresentationTests: XCTestCase {
       "Stabilizing connection")
     XCTAssertEqual(RealtimeArenaPresentation.Sighting.guidance(
       stage: .paused, clockReady: true, roundHasStarted: false),
-      "Point your camera at your opponent. The host can start once both players are ready.")
+      "Keep the game open on both phones. Play starts automatically when both cameras are ready.")
+    XCTAssertEqual(RealtimeArenaPresentation.Sighting.guidance(
+      stage: .paused, clockReady: true, roundHasStarted: true),
+      "Keep the game open on both phones. Play resumes when both reconnect.")
     XCTAssertEqual(RealtimeArenaPresentation.Sighting.rosterStatus(
       connected: true, health: 0), "Respawning")
     XCTAssertEqual(RealtimeArenaPresentation.Sighting.rosterStatus(

@@ -502,6 +502,7 @@ struct TargetingStateMachine: Sendable {
   let thresholds: TargetingThresholds
 
   private var lastValidObservation: TargetingObservation?
+  private var lastVisionProjection: VisionSightingProjection?
   private var lastProcessedObservationAt: Date?
   private var cameraRay: TargetingCameraRay?
   private var hasLockedTarget = false
@@ -525,6 +526,7 @@ struct TargetingStateMachine: Sendable {
 
   mutating func sessionStarted(at date: Date) {
     lastValidObservation = nil
+    lastVisionProjection = nil
     lastProcessedObservationAt = nil
     cameraRay = nil
     hasLockedTarget = false
@@ -553,8 +555,9 @@ struct TargetingStateMachine: Sendable {
     // observations. Empty/ambiguous frames, AR takeover and resets clear it.
     if let previous = snapshot.pose2D, let last = snapshot.poseObservedAt,
       candidate.capturedAt > last, candidate.capturedAt.timeIntervalSince(last) <= 0.1,
-      let pose = candidate.pose2D,
-      let agreement = projection.agreement(between: previous, and: pose),
+      let pose = candidate.pose2D, let previousProjection = lastVisionProjection,
+      let agreement = projection.agreement(
+        between: previous, and: pose, previousProjection: previousProjection),
       let skeleton = projection.skeleton(
         for: agreement.pose, confidence: agreement.confidence, capturedAt: candidate.capturedAt)
     {
@@ -563,10 +566,14 @@ struct TargetingStateMachine: Sendable {
     }
     // Only Quick Duel's measured colliders may benefit from the upper-body
     // fallback. A low whole-pose score cannot authorize a classic 2D claim.
-    ingest(observation, evaluatedAt: date, allowAimClaim: candidate.bodyConfidence >= thresholds.bodyConfidence)
+    ingest(observation, evaluatedAt: date,
+      allowAimClaim: candidate.bodyConfidence >= thresholds.bodyConfidence, visionProjection: projection)
   }
 
-  mutating func ingest(_ observation: TargetingObservation, evaluatedAt date: Date, allowAimClaim: Bool = true) {
+  mutating func ingest(
+    _ observation: TargetingObservation, evaluatedAt date: Date, allowAimClaim: Bool = true,
+    visionProjection: VisionSightingProjection? = nil
+  ) {
     guard snapshot.state != .cameraFailed,
       lastProcessedObservationAt.map({ observation.capturedAt > $0 }) ?? true else {
       return
@@ -615,6 +622,7 @@ struct TargetingStateMachine: Sendable {
       snapshot.state == .targetReacquired
       || (hasLockedTarget && (snapshot.state == .trackingLost || snapshot.state == .searching))
     lastValidObservation = observation
+    lastVisionProjection = visionProjection
     hasLockedTarget = true
     pendingLockState = lockState
     transition(to: isReacquisition ? .targetReacquired : lockState, at: date)
@@ -623,6 +631,7 @@ struct TargetingStateMachine: Sendable {
   mutating func noBodyObserved(capturedAt: Date, evaluatedAt date: Date) {
     guard lastProcessedObservationAt.map({ capturedAt >= $0 }) ?? true else { return }
     lastProcessedObservationAt = capturedAt
+    lastVisionProjection = nil
     // Hysteresis can keep the UI in body lock, but an empty or ambiguous
     // observation must invalidate shot evidence immediately.
     resetAimTracking()
@@ -669,6 +678,7 @@ struct TargetingStateMachine: Sendable {
 
   mutating func sessionBecameUnavailable(at date: Date, cameraFailed: Bool = false) {
     lastValidObservation = nil
+    lastVisionProjection = nil
     lastProcessedObservationAt = nil
     cameraRay = nil
     hasLockedTarget = false

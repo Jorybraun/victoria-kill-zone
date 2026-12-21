@@ -2,6 +2,25 @@ import Foundation
 import simd
 
 enum BodyTargetingGeometry {
+  /// Only measured joints that can form a head or torso collider should
+  /// take precedence over Vision. A tracked root or a limb alone cannot.
+  private static func hasBodyGeometry(_ joints: [String: TargetingVector3]) -> Bool {
+    func measured(_ name: String) -> TargetingVector3? {
+      guard let point = joints[name],
+        [point.x, point.y, point.z].allSatisfy({ $0.isFinite && abs($0) <= 1_000 })
+      else { return nil }
+      return point
+    }
+    func segment(_ from: String, _ to: String, length: ClosedRange<Double>) -> Bool {
+      guard let a = measured(from), let b = measured(to) else { return false }
+      let delta = b - a
+      return length.contains(sqrt(delta.dot(delta)))
+    }
+    return measured("head") != nil
+      || segment("root", "neck_1_joint", length: 0.02...3)
+      || segment("left_arm_joint", "right_arm_joint", length: 0.12...0.75)
+  }
+
   static func observation(
     joints: [String: TargetingVector3],
     isTracked: Bool,
@@ -9,7 +28,7 @@ enum BodyTargetingGeometry {
     project: (TargetingVector3) -> NormalizedTargetingPoint?,
     capturedAt: Date
   ) -> TargetingObservation? {
-    guard let root = joints["root"] else { return nil }
+    guard let root = joints["root"], hasBodyGeometry(joints) else { return nil }
     let neck = joints["neck_1_joint"]
     let head = joints["head"] ?? neck.map {
       TargetingVector3(x: $0.x, y: $0.y + 0.15, z: $0.z)
@@ -273,19 +292,39 @@ struct VisionSightingProjection: Sendable {
 
   private static let minimumAgreement = 0.8
 
+  private var rotation: simd_double3x3 {
+    func axis(_ column: SIMD4<Float>) -> SIMD3<Double> {
+      SIMD3(Double(column.x), Double(column.y), Double(column.z))
+    }
+    let columns = cameraToWorld.columns
+    return simd_double3x3(columns: (axis(columns.0), axis(columns.1), axis(columns.2)))
+  }
+
   /// Score both shoulder pairs with each shared landmark independently.
   /// Only project a nose or neck that passed its own motion check.
-  func agreement(between previous: TargetingPose2D, and current: TargetingPose2D)
+  func agreement(between previous: TargetingPose2D, and current: TargetingPose2D,
+                 previousProjection: VisionSightingProjection)
     -> (confidence: Double, pose: TargetingPose2D)?
   {
-    func location(_ key: String, in pose: TargetingPose2D) -> SIMD2<Double>? {
-      guard let point = pose.joints[key] else { return nil }
-      return raySlope(for: point, head: key == "nose")
+    guard previousProjection.orientation == orientation else { return nil }
+    // Bring previous rays into the current camera basis. Rotation needs no
+    // depth estimate. Translation and actual subject motion still count as drift.
+    let previousToCurrent = simd_transpose(rotation) * previousProjection.rotation
+    func location(_ key: String, previousFrame: Bool = false) -> SIMD2<Double>? {
+      let pose = previousFrame ? previous : current
+      let projection = previousFrame ? previousProjection : self
+      guard let point = pose.joints[key],
+        let slope = projection.raySlope(for: point, head: key == "nose")
+      else { return nil }
+      guard previousFrame else { return slope }
+      let ray = previousToCurrent * SIMD3(slope.x, slope.y, -1)
+      guard ray.x.isFinite, ray.y.isFinite, ray.z.isFinite, ray.z < -1e-6 else { return nil }
+      return SIMD2(ray.x, ray.y) / -ray.z
     }
-    guard let left = location("leftShoulder", in: current),
-      let right = location("rightShoulder", in: current),
-      let oldLeft = location("leftShoulder", in: previous),
-      let oldRight = location("rightShoulder", in: previous)
+    guard let left = location("leftShoulder"),
+      let right = location("rightShoulder"),
+      let oldLeft = location("leftShoulder", previousFrame: true),
+      let oldRight = location("rightShoulder", previousFrame: true)
     else { return nil }
     let span = min(simd_distance(left, right), simd_distance(oldLeft, oldRight))
     guard span.isFinite, span > 0 else { return nil }
@@ -293,7 +332,7 @@ struct VisionSightingProjection: Sendable {
     var joints = current.joints
     var best: Double?
     for key in ["nose", "neck"] {
-      guard let point = location(key, in: current), let oldPoint = location(key, in: previous)
+      guard let point = location(key), let oldPoint = location(key, previousFrame: true)
       else {
         joints.removeValue(forKey: key)
         continue
